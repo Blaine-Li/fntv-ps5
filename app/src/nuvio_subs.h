@@ -94,10 +94,24 @@ void nuvio_subs_on_seek(void);
 /* Whether the last render left subtitles on the canvas. */
 int  nuvio_subs_visible(void);
 
-/* Draws the subtitles for the frame at pts_us into c (cleared first) when
- * anything changed. video is where the picture is on the canvas; lift moves
- * text tracks up (the controls are showing). Returns 1 if c changed. */
-int  nuvio_subs_render(ui_canvas *c, int64_t pts_us, nuvio_rect video, float lift);
+/* One premultiplied RGBA8 subtitle layer to composite on the GPU. */
+typedef struct nuvio_sub_sprite {
+    const uint32_t *px;                /* 0xAABBGGRR premultiplied, stride = w (may be NULL when pixels_changed == 0) */
+    int   w, h;                        /* source bitmap dimensions in px */
+    float dst_x, dst_y, dst_w, dst_h;  /* destination rect in panel px */
+    int   sharp;                       /* 1 = prefer 1:1 point sampling */
+} nuvio_sub_sprite;
+
+/* Called when the visible subtitle layers change (count == 0 clears them).
+ * Pixel pointers are valid only for the duration of the callback. */
+typedef void (*nuvio_sub_upload_fn)(void *ctx, const nuvio_sub_sprite *sprites,
+                                    int count, int pixels_changed);
+
+/* Renders subtitles at the display panel's native resolution (panel_w x panel_h).
+ * video and lift are in panel pixels. Returns 1 if the visible state changed. */
+int  nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect video, float lift,
+                           int panel_w, int panel_h,
+                           nuvio_sub_upload_fn upload, void *ctx);
 
 #ifdef __cplusplus
 }

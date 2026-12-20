@@ -79,6 +79,9 @@ static int s_file_fonts;        /* fonts the open file carries for its styled su
 static int s_session;         /* bumped by close: stale loader results are dropped */
 static int s_loader_up;
 static int s_loader_busy;     /* the loader is parsing a track outside the lock */
+static int s_last_hint = -1;
+static ui_image s_scratch[2];
+static size_t s_scratch_cap[2];
 
 /* What was last drawn, to tell when a redraw is needed. */
 static struct {
@@ -542,6 +545,7 @@ static void clear_fonts(void)
     ass_clear_fonts(s_lib);
     s_nsysfonts = 0;
     s_nattached = 0;
+    s_last_hint = -1;
     if (setup_renderer() != 0)
         evo_bt("subs: libass renderer failed");
 }
@@ -822,6 +826,11 @@ void nuvio_subs_close(void)
         s_stream_map[i] = -1;
     s_last.sel = -2;
     s_last.drew = 0;
+    s_last.bmp_start = INT64_MIN;
+    for (int i = 0; i < 2; i++) {
+        ui_image_free(&s_scratch[i]);
+        s_scratch_cap[i] = 0;
+    }
     pthread_mutex_unlock(&s_lock);
 }
 
@@ -1439,7 +1448,48 @@ int nuvio_subs_add_external(const char *url, const char *lang, const char *label
 
 /* ---- rendering ------------------------------------------------------------ */
 
-static void blend_ass(ui_canvas *c, const ASS_Image *img)
+static int ensure_scratch(int idx, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return -1;
+    const size_t need = (size_t)w * (size_t)h * 4u;
+    if (need > s_scratch_cap[idx]) {
+        uint32_t *nb = (uint32_t *)realloc(s_scratch[idx].px, need);
+        if (!nb)
+            return -1;
+        s_scratch[idx].px = nb;
+        s_scratch_cap[idx] = need;
+    }
+    s_scratch[idx].w = w;
+    s_scratch[idx].h = h;
+    memset(s_scratch[idx].px, 0, need);
+    return 0;
+}
+
+typedef struct sub_box {
+    int x0, y0, x1, y1;
+} sub_box;
+
+static void box_grow(sub_box *b, int x0, int y0, int x1, int y1, int max_w, int max_h)
+{
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > max_w) x1 = max_w;
+    if (y1 > max_h) y1 = max_h;
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    if (b->x1 <= b->x0) {
+        *b = (sub_box){x0, y0, x1, y1};
+        return;
+    }
+    if (x0 < b->x0) b->x0 = x0;
+    if (y0 < b->y0) b->y0 = y0;
+    if (x1 > b->x1) b->x1 = x1;
+    if (y1 > b->y1) b->y1 = y1;
+}
+
+static void blend_ass_band(ui_canvas *c, const ASS_Image *img, int ox, int oy,
+                           int split, int mid2, int band)
 {
     for (; img; img = img->next) {
         if (img->w <= 0 || img->h <= 0)
@@ -1448,13 +1498,22 @@ static void blend_ass(ui_canvas *c, const ASS_Image *img)
         const uint32_t a = 255 - (col & 0xff);
         if (!a)
             continue;
+        if (split) {
+            const int cy2 = img->dst_y + (img->dst_y + img->h);
+            if ((cy2 < mid2 ? 0 : 1) != band)
+                continue;
+        }
         ui_mask m = {img->bitmap, img->w, img->h, img->stride};
-        ui_draw_mask(c, &m, img->dst_x, img->dst_y, (a << 24) | (col >> 8));
+        ui_draw_mask(c, &m, img->dst_x - ox, img->dst_y - oy, (a << 24) | (col >> 8));
     }
 }
 
-int nuvio_subs_render(ui_canvas *c, int64_t pts_us, nuvio_rect v, float lift)
+int nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect v, float lift,
+                          int panel_w, int panel_h,
+                          nuvio_sub_upload_fn upload, void *ctx)
 {
+    if (!upload || panel_w <= 0 || panel_h <= 0)
+        return 0;
     pthread_mutex_lock(&s_lock);
     const int sel = s_selected;
     strack *t = (sel >= 0 && sel < s_ntracks) ? &s_tracks[sel] : NULL;
@@ -1466,14 +1525,15 @@ int nuvio_subs_render(ui_canvas *c, int64_t pts_us, nuvio_rect v, float lift)
     const int layout_changed = s_last.sel != sel || s_last.video.x != v.x || s_last.video.y != v.y ||
                                s_last.video.w != v.w || s_last.video.h != v.h ||
                                s_last.lift != lift || s_last.style_gen != s_style_gen ||
-                               s_last.canvas_w != c->w || s_last.canvas_h != c->h;
+                               s_last.canvas_w != panel_w || s_last.canvas_h != panel_h;
     int changed = 0;
 
     if (!ready) {
         if (s_last.drew || layout_changed) {
-            ui_canvas_clear(c);
+            upload(ctx, NULL, 0, 1);
             changed = s_last.drew;
             s_last.drew = 0;
+            s_last.bmp_start = INT64_MIN;
         }
         goto done;
     }
@@ -1487,21 +1547,85 @@ int nuvio_subs_render(ui_canvas *c, int64_t pts_us, nuvio_rect v, float lift)
         now = pts_us / 1000 - s_delay_ms;
 
     if (t->ass) {
-        ass_set_frame_size(s_rend, c->w, c->h);
+        s_last.bmp_start = INT64_MIN;
+        /* Keep ASS_HINTING_NONE for styled ASS (animations/vsfilter positioning),
+         * and use light autohinting for plain text tracks (SRT/WebVTT). */
+        const int want_hint = t->ass_raw ? ASS_HINTING_NONE : ASS_HINTING_LIGHT;
+        if (want_hint != s_last_hint) {
+            ass_set_hinting(s_rend, (ASS_Hinting)want_hint);
+            s_last_hint = want_hint;
+        }
+        ass_set_frame_size(s_rend, panel_w, panel_h);
         ass_set_storage_size(s_rend, (int)(v.w + 0.5f), (int)(v.h + 0.5f));
         const int top = (int)(v.y + 0.5f), left = (int)(v.x + 0.5f);
-        const int bottom = c->h - (int)(v.y + v.h + 0.5f), right = c->w - (int)(v.x + v.w + 0.5f);
+        const int bottom = panel_h - (int)(v.y + v.h + 0.5f), right = panel_w - (int)(v.x + v.w + 0.5f);
         ass_set_margins(s_rend, top, bottom, left, right);
         /* Plain text may sit in the letterbox bars; styled ASS keeps to the picture. */
         ass_set_use_margins(s_rend, t->ass_raw ? 0 : 1);
-        ass_set_line_position(s_rend, lift > 0.0f ? (double)lift * 100.0 / c->h : 0.0);
+        ass_set_line_position(s_rend, lift > 0.0f ? (double)lift * 100.0 / panel_h : 0.0);
         int chg = 0;
         ASS_Image *img = ass_render_frame(s_rend, t->ass, (long long)now, &chg);
         if (chg || layout_changed) {
-            ui_canvas_clear(c);
-            blend_ass(c, img);
+            sub_box all = {0, 0, 0, 0};
+            for (const ASS_Image *p = img; p; p = p->next) {
+                if (p->w <= 0 || p->h <= 0 || (255 - (p->color & 0xff)) == 0)
+                    continue;
+                box_grow(&all, p->dst_x, p->dst_y, p->dst_x + p->w, p->dst_y + p->h, panel_w, panel_h);
+            }
+            if (all.x1 <= all.x0 || all.y1 <= all.y0) {
+                upload(ctx, NULL, 0, 1);
+                s_last.drew = 0;
+            } else {
+                sub_box boxes[2] = {all, {0, 0, 0, 0}};
+                int nboxes = 1, split = 0, mid2 = 0;
+                /* Split vertically only when tall and strictly disjoint (preserves Z order),
+                 * so a top sign + bottom dialogue avoid allocating a full-screen 4K texture. */
+                if (all.y1 - all.y0 > panel_h / 3) {
+                    sub_box b0 = {0, 0, 0, 0}, b1 = {0, 0, 0, 0};
+                    mid2 = all.y0 + all.y1;
+                    for (const ASS_Image *p = img; p; p = p->next) {
+                        if (p->w <= 0 || p->h <= 0 || (255 - (p->color & 0xff)) == 0)
+                            continue;
+                        const int cy2 = p->dst_y + (p->dst_y + p->h);
+                        box_grow(cy2 < mid2 ? &b0 : &b1, p->dst_x, p->dst_y,
+                                 p->dst_x + p->w, p->dst_y + p->h, panel_w, panel_h);
+                    }
+                    if (b0.x1 > b0.x0 && b1.x1 > b1.x0 && b0.y1 <= b1.y0) {
+                        boxes[0] = b0;
+                        boxes[1] = b1;
+                        nboxes = 2;
+                        split = 1;
+                    }
+                }
+                nuvio_sub_sprite sprites[2];
+                int nsp = 0;
+                for (int b = 0; b < nboxes; b++) {
+                    const int bw = boxes[b].x1 - boxes[b].x0;
+                    const int bh = boxes[b].y1 - boxes[b].y0;
+                    if (ensure_scratch(b, bw, bh) != 0)
+                        continue;
+                    ui_canvas c;
+                    memset(&c, 0, sizeof c);
+                    c.px = s_scratch[b].px;
+                    c.w = bw;
+                    c.h = bh;
+                    c.cx1 = bw;
+                    c.cy1 = bh;
+                    blend_ass_band(&c, img, boxes[b].x0, boxes[b].y0, split, mid2, b);
+                    sprites[nsp].px = s_scratch[b].px;
+                    sprites[nsp].w = bw;
+                    sprites[nsp].h = bh;
+                    sprites[nsp].dst_x = (float)boxes[b].x0;
+                    sprites[nsp].dst_y = (float)boxes[b].y0;
+                    sprites[nsp].dst_w = (float)bw;
+                    sprites[nsp].dst_h = (float)bh;
+                    sprites[nsp].sharp = 1;
+                    nsp++;
+                }
+                upload(ctx, nsp ? sprites : NULL, nsp, 1);
+                s_last.drew = nsp > 0;
+            }
             changed = 1;
-            s_last.drew = img != NULL;
         }
     } else {
         /* Cues over for 30 s are freed (a 4K PGS cue is megabytes, a film has
@@ -1539,16 +1663,59 @@ int nuvio_subs_render(ui_canvas *c, int64_t pts_us, nuvio_rect v, float lift)
             }
         const int64_t ev_start = idx >= 0 ? t->ev[idx].start : INT64_MIN;
         if (ev_start != s_last.bmp_start || layout_changed) {
-            ui_canvas_clear(c);
-            if (idx >= 0) {
+            if (idx < 0) {
+                upload(ctx, NULL, 0, 1);
+            } else {
                 const bmp_event *e = &t->ev[idx];
-                const float sw = t->src_w > 0 ? (float)t->src_w : 1920.0f;
-                const float sh = t->src_h > 0 ? (float)t->src_h : 1080.0f;
-                const float kx = v.w / sw, ky = v.h / sh;
+                const int src_w = t->dec && t->dec->width > 0 ? t->dec->width : t->src_w;
+                const int src_h = t->dec && t->dec->height > 0 ? t->dec->height : t->src_h;
+                const float sw = src_w > 0 ? (float)src_w : 1920.0f;
+                const float sh = src_h > 0 ? (float)src_h : 1080.0f;
+                /* Blu-ray PGS coordinates belong to a 16:9 graphics plane, not the
+                 * cropped active film rect: mapping onto v squashes glyphs and shifts
+                 * signs on 1.85:1 / 2.39:1 films. */
+                nuvio_rect dst = v;
+                if (!strcmp(t->info.codec, "hdmv_pgs_subtitle")) {
+                    const float sar = sw / sh, car = (float)panel_w / (float)panel_h;
+                    if (fabsf(sar - car) < 0.05f) {
+                        dst = (nuvio_rect){0.0f, 0.0f, (float)panel_w, (float)panel_h};
+                    } else {
+                        const float k = fminf((float)panel_w / sw, (float)panel_h / sh);
+                        dst.w = sw * k;
+                        dst.h = sh * k;
+                        dst.x = ((float)panel_w - dst.w) * 0.5f;
+                        dst.y = ((float)panel_h - dst.h) * 0.5f;
+                    }
+                }
+                const float kx = dst.w / sw, ky = dst.h / sh;
                 const float dy = -lift;     /* lift like text */
-                for (int k = 0; k < e->n; k++)
-                    ui_draw_image(c, &e->r[k].img, v.x + e->r[k].x * kx, v.y + e->r[k].y * ky + dy,
-                                  e->r[k].img.w * kx, e->r[k].img.h * ky, 1.0f);
+                nuvio_sub_sprite stack_sp[16];
+                nuvio_sub_sprite *sp = e->n <= 16 ? stack_sp
+                                                  : (nuvio_sub_sprite *)malloc((size_t)e->n * sizeof *sp);
+                if (sp) {
+                    const int px_changed = ev_start != s_last.bmp_start ? 1 : 0;
+                    for (int k = 0; k < e->n; k++) {
+                        const bmp_rect *r = &e->r[k];
+                        const float dx = dst.x + r->x * kx;
+                        const float ry = dst.y + r->y * ky + dy;
+                        const float dw = r->img.w * kx;
+                        const float dh = r->img.h * ky;
+                        sp[k].px = r->img.px;
+                        sp[k].w = r->img.w;
+                        sp[k].h = r->img.h;
+                        sp[k].dst_x = dx;
+                        sp[k].dst_y = ry;
+                        sp[k].dst_w = dw;
+                        sp[k].dst_h = dh;
+                        sp[k].sharp = fabsf(dw - (float)r->img.w) < 0.05f &&
+                                      fabsf(dh - (float)r->img.h) < 0.05f &&
+                                      fabsf(dx - floorf(dx + 0.5f)) < 0.05f &&
+                                      fabsf(ry - floorf(ry + 0.5f)) < 0.05f;
+                    }
+                    upload(ctx, sp, e->n, px_changed);
+                    if (sp != stack_sp)
+                        free(sp);
+                }
             }
             changed = s_last.drew || idx >= 0;
             s_last.drew = idx >= 0;
@@ -1561,8 +1728,8 @@ done:
     s_last.video = v;
     s_last.lift = lift;
     s_last.style_gen = s_style_gen;
-    s_last.canvas_w = c->w;
-    s_last.canvas_h = c->h;
+    s_last.canvas_w = panel_w;
+    s_last.canvas_h = panel_h;
     pthread_mutex_unlock(&s_lock);
     return changed;
 }

@@ -30,7 +30,6 @@
 #include "ui/player_ui.h"
 #include "nuvio_session.h"
 #include "nuvio_subs.h"
-#include "ui_canvas.h"
 #include "ui_image.h"
 #include "ui_text.h"
 
@@ -109,13 +108,71 @@ namespace {
 
 constexpr int kScreenNone = 0;
 constexpr int kScreenPlayer = 2;
-constexpr int CW = 1920, CH = 1080;     /* overlay canvases */
 
 evo::PlaybackController *s_pb = nullptr;
 int s_user_id = -1;
-ui_canvas s_osd_canvas, s_sub_canvas;
 /* Jelly5: the GPU interface (src/ui/player_ui) in place of Nuvio's canvas one. */
 ui::PlayerUi s_osd;
+
+/* Subtitle layers uploaded at panel resolution (4K on 4K TVs) into gfx_pool. */
+struct SubSprite {
+    gfx::Texture *tex = nullptr;
+    float x = 0, y = 0, w = 0, h = 0;
+    bool sharp = false;
+};
+std::vector<SubSprite> s_sub_sprites;
+
+void clear_sub_sprites()
+{
+    for (SubSprite &sp : s_sub_sprites)
+        gfx::texture_release(sp.tex);
+    s_sub_sprites.clear();
+}
+
+void upload_sub_sprites(void *, const nuvio_sub_sprite *sprites, int count, int pixels_changed)
+{
+    if (!sprites || count <= 0) {
+        clear_sub_sprites();
+        return;
+    }
+    if (!pixels_changed && (int)s_sub_sprites.size() == count) {
+        for (int i = 0; i < count; i++) {
+            s_sub_sprites[i].x = sprites[i].dst_x;
+            s_sub_sprites[i].y = sprites[i].dst_y;
+            s_sub_sprites[i].w = sprites[i].dst_w;
+            s_sub_sprites[i].h = sprites[i].dst_h;
+            s_sub_sprites[i].sharp = sprites[i].sharp != 0;
+        }
+        return;
+    }
+    std::vector<SubSprite> next;
+    next.reserve((size_t)count);
+    for (int i = 0; i < count; i++) {
+        const nuvio_sub_sprite &src = sprites[i];
+        if (!src.px || src.w <= 0 || src.h <= 0)
+            continue;
+        gfx::Texture *tex = gfx::texture_from_pixels(src.px, src.w, src.h, src.w);
+        if (!tex)
+            continue;
+        next.push_back({tex, src.dst_x, src.dst_y, src.dst_w, src.dst_h, src.sharp != 0});
+    }
+    clear_sub_sprites();
+    s_sub_sprites = std::move(next);
+}
+
+void draw_sub_sprites()
+{
+    if (s_sub_sprites.empty() || evo::DisplayWidth <= 0)
+        return;
+    const float k = (float)evo::DisplayWidth / gfx::W;
+    for (const SubSprite &sp : s_sub_sprites) {
+        const gfx::Rect r = {sp.x / k, sp.y / k, sp.w / k, sp.h / k};
+        if (sp.sharp)
+            gfx::image_sharp(r, sp.tex, 1.f);
+        else
+            gfx::image(r, sp.tex, 1.f, 0.f, false);
+    }
+}
 
 /* Jelly5: headless (music behind the menus) - nothing drawn, no controller; the
  * status and request are published for the app to draw. */
@@ -774,20 +831,20 @@ float video_pixel_aspect()
     return std::isfinite(ratio) && ratio > 0.0f ? ratio : 1.0f;
 }
 
-nuvio_rect video_rect(const pp_video_frame &f)
+nuvio_rect video_rect(const pp_video_frame &f, int pw, int ph)
 {
-    nuvio_rect r = {0, 0, (float)CW, (float)CH};
+    nuvio_rect r = {0, 0, (float)pw, (float)ph};
     float dw = (float)(f.disp_w ? f.disp_w : 16) * video_pixel_aspect();
     float dh = (float)(f.disp_h ? f.disp_h : 9);
     const int mode = (int)s_pb->getViewMode();
     if (mode == 2)
         return r;
-    const float sx = CW / dw, sy = CH / dh;
+    const float sx = (float)pw / dw, sy = (float)ph / dh;
     const float k = mode == 1 ? std::max(sx, sy) : std::min(sx, sy);
     r.w = dw * k;
     r.h = dh * k;
-    r.x = (CW - r.w) * 0.5f;
-    r.y = (CH - r.h) * 0.5f;
+    r.x = ((float)pw - r.w) * 0.5f;
+    r.y = ((float)ph - r.h) * 0.5f;
     return r;
 }
 
@@ -1188,8 +1245,6 @@ extern "C" void nuvio_player_init(int user_id)
     pp_playback_init(&g_pp_pb);
     pp_playback_set_output(&g_pp_pb, evo::DisplayWidth, evo::DisplayHeight, PP_ASPECT_FIT);
     evo_vdec_prefer_nv12(1);
-    if (ui_canvas_init(&s_osd_canvas, CW, CH) != 0 || ui_canvas_init(&s_sub_canvas, CW, CH) != 0)
-        evo_bt("nuvio: overlay canvases could not be allocated");
     if (ui_text_init() != 0)
         evo_bt("nuvio: fonts failed");
     if (nuvio_subs_init() != 0)
@@ -1670,8 +1725,13 @@ extern "C" void nuvio_player_run(const char *json)
         }
 
         bool sub_changed = false;
-        if (s.started && have)
-            sub_changed = nuvio_subs_render(&s_sub_canvas, pts, video_rect(f), s_osd.subtitle_lift()) != 0;
+        if (s.started && have) {
+            const float sy = (float)evo::DisplayHeight / gfx::H;
+            sub_changed = nuvio_subs_render_gpu(pts, video_rect(f, evo::DisplayWidth, evo::DisplayHeight),
+                                                s_osd.subtitle_lift() * sy,
+                                                evo::DisplayWidth, evo::DisplayHeight,
+                                                upload_sub_sprites, nullptr) != 0;
+        }
         const bool osd_changed = s_osd.wants_frame(s.st);
         /* A frame is drawn when something in it changed: a new picture, subtitles, the
          * interface. (A per-buffer "stale" check redrew the same picture on every
@@ -1708,10 +1768,10 @@ extern "C" void nuvio_player_run(const char *json)
             }
             if (!vr_cinema || vr_cinema_on)
                 evo_agc_vr_capture_video();   /* PS VR2: the film apart from subtitles and menus */
-            if (have && (nuvio_subs_visible() || sub_changed))
-                evo_agc_composite_overlay(0, s_sub_canvas.px, CW, CH, sub_changed ? 1 : 0, 1.0f);
             evo_agc_vr_set_controls(s_osd.controls_shown() ? 1 : 0);
             gfx::begin_overlay();
+            if (have)
+                draw_sub_sprites();
             s_osd.draw(s.st);
             gfx::end_overlay();   /* also frees what art::tick evicted, the OSD's old text */
             if ((++overlay_frames % 120) == 0)
@@ -1781,6 +1841,7 @@ extern "C" void nuvio_player_run(const char *json)
     sync_cancel(s);
     s_pb->stopPlayback();
     screen = kScreenNone;
+    clear_sub_sprites();
     nuvio_subs_close();
     if (!headless)
         ui_image_clear();   /* headless, the app's own artwork is in it */

@@ -517,7 +517,7 @@ static void scene_quad(const Rect &r, const Texture *t, float u0, float v0, floa
 }
 
 void quad(const Rect &r, const Texture *t, float u0, float v0, float u1, float v1, uint32_t c_tl,
-          uint32_t c_tr, uint32_t c_bl, uint32_t c_br, float radius)
+          uint32_t c_tr, uint32_t c_bl, uint32_t c_br, float radius, bool bilinear = true)
 {
     if (r.w <= 0 || r.h <= 0)
         return;
@@ -577,7 +577,7 @@ void quad(const Rect &r, const Texture *t, float u0, float v0, float u1, float v
                                v[0].rgba, v[1].rgba, v[2].rgba, v[3].rgba, whole ? radius : 0.f);
                     continue;
                 }
-                draw_mesh(v, 4, kQuad, 6, t, &r, radius);
+                draw_mesh(v, 4, kQuad, 6, t, &r, radius, bilinear);
             }
         return;
     }
@@ -587,7 +587,7 @@ void quad(const Rect &r, const Texture *t, float u0, float v0, float u1, float v
         {r.x, r.y + r.h, c_bl, u0, v1},
         {r.x + r.w, r.y + r.h, c_br, u1, v1},
     };
-    draw_mesh(v, 4, kQuad, 6, t, &r, radius);
+    draw_mesh(v, 4, kQuad, 6, t, &r, radius, bilinear);
 }
 
 Texture *make_shadow_texture()
@@ -985,6 +985,17 @@ void image(const Rect &r, const Texture *t, float opacity, float radius, bool co
     }
     const uint32_t c = premul(0xffffffffu, opacity);
     quad(r, t, u0, v0, u1, v1, c, c, c, c, radius);
+}
+
+void image_sharp(const Rect &r, const Texture *t, float opacity)
+{
+    if (!t || opacity <= 0.f || t->w <= 0 || t->h <= 0)
+        return;
+    const bool exact = s_ox == 0.f && s_oy == 0.f &&
+                       std::fabs(r.w * s_scale - (float)t->w) < 0.1f &&
+                       std::fabs(r.h * s_scale - (float)t->h) < 0.1f;
+    const uint32_t c = premul(0xffffffffu, opacity);
+    quad(r, t, 0.f, 0.f, 1.f, 1.f, c, c, c, c, 0.f, !exact);
 }
 
 void image_uv(const Rect &r, const Texture *t, float u0, float v0, float u1, float v1, float opacity, float radius)

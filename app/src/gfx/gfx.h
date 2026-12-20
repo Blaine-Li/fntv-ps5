@@ -71,6 +71,9 @@ void fill_vgradient(const Rect &r, uint32_t top, uint32_t bottom, float radius =
 void fill_hgradient(const Rect &r, uint32_t left, uint32_t right, float radius = 0);
 /* A texture into r: stretched, or cropped to fill it (cover). */
 void image(const Rect &r, const Texture *t, float opacity = 1, float radius = 0, bool cover = true);
+/* Draws a texture with point sampling when it lands 1:1 on panel pixels
+ * (e.g. native-resolution subtitles), else bilinearly. */
+void image_sharp(const Rect &r, const Texture *t, float opacity = 1);
 /* Frosted glass: blurs what is already drawn under r (Gaussian, sigma in logical
  * pixels) and puts it back into r's rounded shape. Draw the panel's tint over
  * it. false (nothing drawn) when the GPU has no room for it this frame. */
