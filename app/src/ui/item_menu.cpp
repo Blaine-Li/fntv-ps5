@@ -122,6 +122,11 @@ void ItemMenu::input(uint32_t p, Action *action)
         return;
     }
     const int rows = m_picking ? (int)m_versions.size() : (int)m_options.size();
+    if (rows <= 0) {
+        close();
+        return;
+    }
+    m_focus = std::max(0, std::min(m_focus, rows - 1));
     if (p & NUVIO_BTN_UP)
         m_focus = std::max(0, m_focus - 1);
     else if (p & NUVIO_BTN_DOWN)

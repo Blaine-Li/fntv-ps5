@@ -22,13 +22,14 @@ class SettingsScreen : public Screen {
 public:
     enum Row {
         SwitchUser, SignOut,
-        Quality, Version, Upscale, Buffer, AudioLang, SubMode, SubLang, SubSize, SubBackground, Autoplay, StillWatching, AudioDelay,
-        NightMode, DarkMode, Bitstream,
-        ThemeMusic,
-        LargePosterBadges,
+        AppLanguage, HomePosters, LargePosterBadges, Ratings, DarkMode, ThemeMusic,
+        Quality, Version, Buffer, Autoplay, StillWatching,
+        Upscale, Refresh, VrAuto, VrAmbilight, VrSoftness,
+        AudioLang, AudioDelay, NightMode, Bitstream,
+        SubMode, SubLang, SubSize, SubBackground,
         SkipIntro, SkipOutro, SkipRecap, SkipPreview, SkipCommercial,   /* "Hopp over": in segments::Type order */
         SeerrOn, SeerrUrl, SeerrAuth, SeerrAccount, SeerrImages, SeerrTest,
-        AppLanguage, HomePosters, Ratings, Refresh, VrAuto, VrAmbilight, VrSoftness, Updates, Together, ServerInfo, About, RowCount
+        Updates, Together, ServerInfo, About, RowCount
     };
     explicit SettingsScreen(jf::Client &client) : m_client(client) {}
     ~SettingsScreen() override;   /* the keyboard's callback points here */

@@ -291,6 +291,8 @@ const std::unordered_map<std::string, const char *> &polish_table()
         {"Bildefrekvens", "Częstotliwość odświeżania"},
         {"Demp høye lyder (nattmodus)", "Przycisz głośne dźwięki (tryb nocny)"},
         {"Bruk svart bakgrunn (mørk modus)", "Użyj czarnego tła (tryb ciemny)"},
+        {"Grensesnitt", "Interfejs"},
+        {"Hold for å sortere", "Przytrzymaj, aby sortować"},
         {"Bilder på Hjem", "Obrazy na stronie głównej"}, {"Plakater", "Plakaty"}, {"Liggende", "Poziome"},
         {"Store plakatmerker med høy kontrast", "Duże oznaczenia na plakatach o wysokim kontraście"},
         {"60 Hz (TV-en har ikke 120 Hz)", "60 Hz (telewizor nie obsługuje 120 Hz)"},

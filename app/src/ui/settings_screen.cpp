@@ -50,26 +50,31 @@ static_assert(SettingsScreen::SkipOutro - SettingsScreen::SkipIntro == segments:
                   SettingsScreen::SkipCommercial - SettingsScreen::SkipIntro == segments::Commercial,
               "the segment rows follow segments::Type");
 
-/* (4, about, has none; 5 is what to do at intros, credits ...) */
-const char *kHeaders[] = {"Konto", "Avspilling", "Seerr", "Generelt", "", "Hopp over"};
+/* (7 is Seerr, untranslated; 9, about, has no header.) */
+const char *kHeaders[] = {"Konto", "Grensesnitt", "Avspilling", "Video", "Lyd", "Undertekster",
+                          "Hopp over", "Seerr", "Generelt", ""};
 
-/* Its card: 0 account, 1 playback, 5 skipping, 2 Seerr, 3 general, 4 about (no header). */
+/* Its card follows the Row groups in settings_screen.h. */
 int section_of(int row)
 {
-    return row <= SettingsScreen::SignOut          ? 0
-           : row <= SettingsScreen::LargePosterBadges ? 1
-           : row <= SettingsScreen::SkipCommercial ? 5
-           : row <= SettingsScreen::SeerrTest  ? 2
-           : row == SettingsScreen::About      ? 4
-                                               : 3;
+    return row <= SettingsScreen::SignOut           ? 0
+           : row <= SettingsScreen::ThemeMusic      ? 1
+           : row <= SettingsScreen::StillWatching   ? 2
+           : row <= SettingsScreen::VrSoftness      ? 3
+           : row <= SettingsScreen::Bitstream       ? 4
+           : row <= SettingsScreen::SubBackground   ? 5
+           : row <= SettingsScreen::SkipCommercial  ? 6
+           : row <= SettingsScreen::SeerrTest       ? 7
+           : row == SettingsScreen::About           ? 9
+                                                    : 8;
 }
 
 /* Left/Right changes it (the rest act on Cross). */
 bool adjustable(int r)
 {
-    return (r >= SettingsScreen::Quality && r <= SettingsScreen::SkipCommercial) || r == SettingsScreen::SeerrOn ||
-           r == SettingsScreen::SeerrAuth || r == SettingsScreen::SeerrImages ||
-           (r >= SettingsScreen::AppLanguage && r <= SettingsScreen::Updates);
+    return (r >= SettingsScreen::AppLanguage && r <= SettingsScreen::SkipCommercial) ||
+           r == SettingsScreen::SeerrOn || r == SettingsScreen::SeerrAuth ||
+           r == SettingsScreen::SeerrImages || r == SettingsScreen::Updates;
 }
 
 /* The sign-in Seerr gets: where the server has no Quick Connect (Emby; Seerr has
@@ -93,46 +98,46 @@ const char *auth_name(seerr_service::Auth a, const jf::Client &c)
 const char *label_of(int row)
 {
     const char *const labels[] = {T("Bytt bruker eller server"),
-                                         T("Logg ut"),
-                                         T("Maks kvalitet"),
-                                         T("Filmer med flere versjoner"),
-                                         T("Oppskalering"),
-                                         T("Buffer"),
-                                         T("Foretrukket lydspråk"),
-                                         T("Undertekster"),
-                                         T("Undertekstspråk"),
-                                         T("Undertekststørrelse"),
-                                         T("Undertekstbakgrunn"),
-                                         T("Spill neste episode automatisk"),
-                                         T("Spør om du fortsatt ser på"),
-                                         T("Lydforsinkelse"),
-                                         T("Demp høye lyder (nattmodus)"),
-                                         T("Bruk svart bakgrunn (mørk modus)"),
-                                         T("HDMI-bitstr\xC3\xB8m"),
-                                         T("Temamusikk"),
-                                         T("Store plakatmerker med høy kontrast"),
-                                         T("Intro"),
-                                         T("Rulletekst"),
-                                         T("Oppsummering"),
-                                         T("Forhåndsvisning"),
-                                         T("Reklame"),
-                                         "Seerr",
-                                         T("Adresse"),
-                                         T("P\xC3\xA5logging"),
-                                         T("Seerr-konto"),
-                                         T("Bilder rett fra TMDB"),
-                                         T("Test tilkoblingen"),
-                                         T("Språk"),
-                                         T("Bilder på Hjem"),
-                                         T("Vurdering"),
-                                         T("Bildefrekvens"),
-                                         T("Bytt til PS VR2 automatisk"),
-                                         T("Ambilight i PS VR2"),
-                                         T("Skarphet i PS VR2"),
-                                         T("Se etter oppdateringer"),
-                                         T("Se sammen"),
-                                         "Server",
-                                         T("Om Jelly5")};
+                                  T("Logg ut"),
+                                  T("Språk"),
+                                  T("Bilder på Hjem"),
+                                  T("Store plakatmerker med høy kontrast"),
+                                  T("Vurdering"),
+                                  T("Bruk svart bakgrunn (mørk modus)"),
+                                  T("Temamusikk"),
+                                  T("Maks kvalitet"),
+                                  T("Filmer med flere versjoner"),
+                                  T("Buffer"),
+                                  T("Spill neste episode automatisk"),
+                                  T("Spør om du fortsatt ser på"),
+                                  T("Oppskalering"),
+                                  T("Bildefrekvens"),
+                                  T("Bytt til PS VR2 automatisk"),
+                                  T("Ambilight i PS VR2"),
+                                  T("Skarphet i PS VR2"),
+                                  T("Foretrukket lydspråk"),
+                                  T("Lydforsinkelse"),
+                                  T("Demp høye lyder (nattmodus)"),
+                                  T("HDMI-bitstr\xC3\xB8m"),
+                                  T("Undertekster"),
+                                  T("Undertekstspråk"),
+                                  T("Undertekststørrelse"),
+                                  T("Undertekstbakgrunn"),
+                                  T("Intro"),
+                                  T("Rulletekst"),
+                                  T("Oppsummering"),
+                                  T("Forhåndsvisning"),
+                                  T("Reklame"),
+                                  "Seerr",
+                                  T("Adresse"),
+                                  T("P\xC3\xA5logging"),
+                                  T("Seerr-konto"),
+                                  T("Bilder rett fra TMDB"),
+                                  T("Test tilkoblingen"),
+                                  T("Se etter oppdateringer"),
+                                  T("Se sammen"),
+                                  "Server",
+                                  T("Om Jelly5")};
     static_assert(sizeof labels / sizeof *labels == SettingsScreen::RowCount, "a label per row");
     return labels[row];
 }
@@ -625,8 +630,8 @@ void SettingsScreen::draw(double, float dt)
         const int sec = section_of(r);
         if (sec != last_section) {
             last_section = sec;
-            if (sec != 4)
-                gfx::text(left + 8, ys[r] - 22 - off, sec == 2 ? kHeaders[sec] : T(kHeaders[sec]), {gfx::Bold, 22}, kText3);
+            if (sec != 9)
+                gfx::text(left + 8, ys[r] - 22 - off, sec == 7 ? kHeaders[sec] : T(kHeaders[sec]), {gfx::Bold, 22}, kText3);
         }
         const bool focus = r == m_row;
         const gfx::Rect rr{left, ys[r] - off, width, row_h};

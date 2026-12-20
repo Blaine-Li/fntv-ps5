@@ -60,7 +60,7 @@ public:
 
 private:
     enum Zone { Buttons, Seasons, Episodes, Extras, Cast, Similar, ZoneCount };
-    enum Button { PlayButton, RestartButton, ShuffleButton, TrailerButton, WatchedButton, FavouriteButton };
+    enum Button { PlayButton, VersionsButton, RestartButton, ShuffleButton, TrailerButton, WatchedButton, FavouriteButton };
 
     struct Data {
         std::mutex lock;

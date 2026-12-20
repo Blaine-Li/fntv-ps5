@@ -1076,7 +1076,8 @@ static bool blur_layers(int bx0, int by0, int bx1, int by1, float sp, evo_agc_la
                         evo_agc_layer_surface_t **pv, Texture *out)
 {
     const float reach = 3.f * sp + 2.f;
-    const int gy0 = std::max(0, (int)(by0 - reach)), gy1 = std::min(s_ph, (int)(by1 + reach));
+    const int gy0 = std::max(0, (int)std::floor(by0 - reach)),
+              gy1 = std::min(s_ph, (int)std::ceil(by1 + reach));
     static bool s_no_clear = (evo_agc_layers_set_clear(0), true);
     (void)s_no_clear;
     static unsigned s_pane = 0;
@@ -1208,9 +1209,9 @@ int backdrop_blur(const Rect &r, float radius, float sigma, float opacity, float
     }
     if (cx1 <= cx0 || cy1 <= cy0)
         return 0;   /* clipped away: nothing to blur */
-    /* The blurred area: the pane, grown for the shader's refraction, which samples
-     * from just outside the rim. */
-    const int m = shader ? (int)std::ceil(30.f * s_scale) : 0;
+    /* The blurred area: the pane, grown for the shader's refraction and dispersion,
+     * which sample from outside the rim. */
+    const int m = shader ? (int)std::ceil(36.f * s_scale) : 0;
     const int bx0 = std::max(0, x0 - m), by0 = std::max(0, y0 - m), bx1 = std::min(s_pw, x1 + m),
               by1 = std::min(s_ph, y1 + m);
     evo_agc_layer_surface_t *h = nullptr, *v = nullptr;
@@ -1263,6 +1264,10 @@ int backdrop_blur(const Rect &r, float radius, float sigma, float opacity, float
                  col, col, col, 0);
         }
     }
+    /* Wait for glass_pass / lens quads to finish sampling v before releasing
+     * the layer pair back to the pool for the next pane in the same frame. */
+    if (result > 0)
+        gpu_barrier();
     evo_agc_layer_release(h);
     evo_agc_layer_release(v);
     return result;

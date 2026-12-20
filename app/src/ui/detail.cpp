@@ -375,6 +375,8 @@ std::vector<Detail::Button> Detail::buttons() const
                           t == "MusicVideo";
     if (m_view.have_target || (!m_view.have_detail && playable))
         b.push_back(PlayButton);
+    if (versions().size() > 1)
+        b.push_back(VersionsButton);
     if (m_view.have_target && m_view.target.position_ticks > 0)
         b.push_back(RestartButton);
     /* Tilfeldig: two episodes to mix at least (counted, not copied: every frame). Not in a
@@ -589,6 +591,12 @@ Action Detail::input(uint32_t p)
                 a.kind = Action::Changed;
                 a.item = m_view.item;
                 apply_local(ch, true);
+            } else if (btn == VersionsButton) {
+                const std::vector<jf::Version> v = versions();
+                if (v.size() > 1) {
+                    m_version_play = Action::Play;
+                    m_menu.open_versions(m_view.target, v);
+                }
             } else if (btn == TrailerButton) {
                 a.kind = Action::PlayFromStart;
                 a.item = m_view.trailer;
@@ -812,6 +820,13 @@ void Detail::draw_top(float y0, float dt)
                 gfx::fill({tx, cy - 3, 90 * pct, 6}, fg, 3);
                 if (!sub.empty())
                     gfx::text(tx + 104, cy + 8, sub, {gfx::Medium, 24}, alpha(fg, 0.75f));
+            }
+        } else if (bs[i] == VersionsButton) {
+            /* Sleek down chevron matching the Play/Heart icon style. */
+            const float ax = r.x + r.w / 2, ay = cy - 4;
+            for (int s = 0; s < 10; s++) {
+                gfx::fill({ax - 10 + s * 1.0f, ay + s * 1.0f, 3.2f, 3.2f}, fg, 1.f);
+                gfx::fill({ax + 7 - s * 1.0f, ay + s * 1.0f, 3.2f, 3.2f}, fg, 1.f);
             }
         } else if (bs[i] == RestartButton) {
             gfx::text(r.x + r.w / 2, cy + 9, T("Fra start"), st, fg, 1);
