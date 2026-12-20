@@ -3586,7 +3586,7 @@ static const char *const k_up_mode_name[] = { "Off", "Sharp", "AI" };
  * so the image covers [W*(1-sx)/2, W*(1+sx)/2] - the plan keeps exactly that
  * footprint. Returns 1 with `pl` filled when the chain should run.
  */
-static int agc_upscale_plan(uint32_t src_w, uint32_t src_h, int ten_bit,
+static int agc_upscale_plan(uint32_t src_w, uint32_t src_h, int ten_bit, int hdr_src,
                             float sx, float sy, agc_up_plan_t *pl)
 {
     int mode = g_agc_dev.up.requested;
@@ -3612,8 +3612,10 @@ static int agc_upscale_plan(uint32_t src_w, uint32_t src_h, int ten_bit,
     if (y1 > g_agc_dev.height) y1 = g_agc_dev.height;
 
     if (mode != EVO_AGC_UPSCALE_OFF) {
-        if (ten_bit)
+        if (hdr_src)
             reason = "HDR source";
+        else if (ten_bit)
+            reason = "10-bit source";
         else if (ratio <= 1.05f)
             reason = "source >= output";
         else if (x1 <= x0 || y1 <= y0 || !up_fits(src_w, src_h, 4u) ||
@@ -3654,6 +3656,7 @@ static int agc_upscale_plan(uint32_t src_w, uint32_t src_h, int ten_bit,
     if (reason || mode == EVO_AGC_UPSCALE_OFF) {
         g_agc_dev.up.label = mode == EVO_AGC_UPSCALE_OFF ? "Off"
             : !strcmp(reason, "HDR source") ? "Off (HDR source)"
+            : !strcmp(reason, "10-bit source") ? "Off (10-bit source)"
             : !strcmp(reason, "source >= output") ? "Off (source >= output)"
             : "Off (unavailable)";
         mode = EVO_AGC_UPSCALE_OFF;
@@ -3999,8 +4002,8 @@ int evo_agc_blit_yuv(const uint8_t *y,  int y_pitch,
     const uint32_t src_w = (disp_w > 0 && disp_w <= coded_w) ? (uint32_t)disp_w : (uint32_t)coded_w;
     const uint32_t src_h = (disp_h > 0 && disp_h <= coded_h) ? (uint32_t)disp_h : (uint32_t)coded_h;
     agc_up_plan_t up_plan;
-    /* the upscalers are SDR-only: off for any HDR source, 8-bit ones too */
-    const int upscale = agc_upscale_plan(src_w, src_h, ten_bit || hdr_src, sx, sy, &up_plan);
+    /* the upscalers are 8-bit SDR-only: off for HDR or 10-bit sources */
+    const int upscale = agc_upscale_plan(src_w, src_h, ten_bit, hdr_src, sx, sy, &up_plan);
 
     /* 2. Fullscreen viewport and scissor */
     if (!upscale) {

@@ -271,6 +271,10 @@ static int hold_snapshot(pp_playback *pb)
     pb->hold_planar  = planar;
     pb->hold_ten_bit = pb->gl_ten_bit;
     pb->hold_color_trc = pb->gl_color_trc;
+    pb->hold_color_primaries = pb->gl_color_primaries;
+    pb->hold_colorspace = pb->gl_colorspace;
+    pb->hold_color_range = pb->gl_color_range;
+    pb->hold_pts_us = pb->display_pts_us;
     pb->hold_ypitch  = pb->gl_src_ypitch;
     pb->hold_uvpitch = pb->gl_src_uvpitch;
     pb->hold_upitch  = pb->gl_src_upitch;
@@ -349,6 +353,8 @@ int pp_playback_push_frame(pp_playback *pb, const pp_frame *src)
         if (ch < dh) ch = dh;
         ch = (ch + 1u) & ~1u;             /* even -> UV plane is ch/2 rows     */
         syp = src->strides[0] > 0 ? src->strides[0] : (int)src->width * bpp;
+        if (cw > dw && syp < (int)(cw * (uint32_t)bpp))
+            cw = dw & ~1u;
     }
 
     t0 = now_us();
@@ -364,6 +370,9 @@ int pp_playback_push_frame(pp_playback *pb, const pp_frame *src)
     if (pb->lock) pthread_mutex_lock(mtx(pb));
     pb->gl_ten_bit = (src->format == PP_FRAME_YUV420P10 || src->format == PP_FRAME_NV12_10);
     pb->gl_color_trc = src->color_trc;
+    pb->gl_color_primaries = src->color_primaries;
+    pb->gl_colorspace = src->colorspace;
+    pb->gl_color_range = src->color_range;
     pb->gl_src_y  = src->planes[0];
     pb->gl_src_ypitch = syp;
     if (src->format == PP_FRAME_NV12 || src->format == PP_FRAME_NV12_10) {
@@ -442,6 +451,10 @@ int pp_playback_get_video_frame(pp_playback *pb, pp_video_frame *f)
         f->disp_h   = pb->hold_dh;
         f->ten_bit  = pb->hold_ten_bit;
         f->color_trc = pb->hold_color_trc;
+        f->color_primaries = pb->hold_color_primaries;
+        f->colorspace = pb->hold_colorspace;
+        f->color_range = pb->hold_color_range;
+        f->pts_us   = pb->hold_pts_us;
         f->ready    = 1;
         f->held     = 1;
         got = 1;
@@ -460,6 +473,10 @@ int pp_playback_get_video_frame(pp_playback *pb, pp_video_frame *f)
         f->disp_h   = pb->gl_dh;
         f->ten_bit  = pb->gl_ten_bit;
         f->color_trc = pb->gl_color_trc;
+        f->color_primaries = pb->gl_color_primaries;
+        f->colorspace = pb->gl_colorspace;
+        f->color_range = pb->gl_color_range;
+        f->pts_us   = pb->display_pts_us;
         f->ready    = 1;
         got = 1;
     }

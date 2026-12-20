@@ -372,6 +372,7 @@ const std::unordered_map<std::string, const char *> &english_table()
         {"Oppskalering gjør video med lavere oppløsning enn TV-en skarpere (ikke HDR). AI er laget for animasjon.", "Upscaling sharpens video with a lower resolution than the TV (not HDR). AI is made for animation."},
         {"Skarp (FSR 1)", "Sharp (FSR 1)"},
         {"Av (HDR-video)", "Off (HDR video)"},
+        {"Av (10-bit video)", "Off (10-bit video)"},
         {"Av (videoen er like skarp som skjermen)", "Off (the video is as sharp as the screen)"},
         {"Av (ikke tilgjengelig)", "Off (not available)"},
         {"Oppskalering: bruker et mindre AI-nett, GPU-en rakk ikke mer", "Upscaling: using a smaller AI network, the GPU couldn't keep up"},

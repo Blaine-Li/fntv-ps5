@@ -50,7 +50,6 @@ extern int                 playback_profile;
 /* Start-of-stream pre-buffer hold - see the note in Bridge.cpp. */
 extern volatile int        pb_prebuffer_hold;
 extern volatile int        pb_scrub_hold;
-extern struct SwsContext  *play_sws;
 extern AVFormatContext    *play_fmt;
 
 extern evo_vdec           *g_vdec;   /* the live video decoder (A6, owned by main.c) */
@@ -141,32 +140,16 @@ volatile int video_decode_hold = 0;
 AVPacket *video_video_pending_pkt = NULL;
 pthread_mutex_t video_frame_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-uint32_t *video_frame_pixels = NULL;   /* aliases into the ring; read by main.c's legacy renderers */
+uint32_t *video_frame_pixels = NULL;   /* unused legacy symbol */
 int video_frame_w = 0;
 int video_frame_h = 0;
 int video_frame_loaded = 0;
 
 /*
- * Internal to convert_frame_via_sws — nothing outside touches the ring.
- *
- * #6: this is the exotic-pixel-format swscale fallback (evo_vdec_receive() == 2
- * or the product backend inactive) — the product path presents through
- * pp_playback's display model, not this ring. Backed by the evo_direct_mem
- * slab and grow-only: the buffers are (re)allocated only when a frame arrives
- * larger than the current slot size, so a seek or a same-resolution re-open
- * reuses them and playback never churns the heap. Count trimmed 8 -> 3
- * (VIDEO_ROTATE_BUFFERS) — enough for one presented + one just-written + one
- * in-flight without the legacy renderer tearing.
- */
-static uint32_t *video_rotate_pixels[VIDEO_ROTATE_BUFFERS] = {0};
-static size_t    video_rotate_slot_bytes = 0;
-static int video_rotate_index = 0;
-
-/*
- * The same ring, for the exotic-pixel-format fallback that still reaches the
- * screen. swscale brings anything the pipeline does not take natively - 4:2:2,
- * 4:4:4, 10-bit 4:4:4, GBRP, paletted - down to planar 4:2:0 at the source's
- * bit depth, which pp_frame does take.
+ * Exotic-pixel-format ring that reaches the screen. swscale brings anything
+ * the pipeline does not take natively - 4:2:2, 4:4:4, 10-bit 4:4:4, GBRP,
+ * paletted, full-range YUVJ420P - down to limited-range planar 4:2:0 at the
+ * source's bit depth, which pp_frame does take.
  *
  * Three slots because pp_playback_push_frame BORROWS the planes rather than
  * copying them: one being displayed, one just written, one in flight.
@@ -181,6 +164,7 @@ static uint8_t *video_sw420_buf[VIDEO_ROTATE_BUFFERS] = {0};
 static size_t   video_sw420_slot_bytes = 0;
 static int      video_sw420_index = 0;
 static int      video_sw420_w = 0, video_sw420_h = 0, video_sw420_fmt = -1;
+static int      video_sw420_range = -1, video_sw420_spc = -1, video_sw420_trc = -1;
 static struct SwsContext *video_sw420_sws = NULL;
 
 /*
@@ -231,7 +215,6 @@ static void sw420_reap(const sw420_retired *keep, const uint8_t *shown)
 }
 
 static int present_pp_frame(const pp_frame *pf);
-static int convert_frame_via_sws(AVFrame *frame);
 static int convert_frame_to_pp420(AVFrame *frame, pp_frame *out);
 static void prospero_video_queue_drain_nonkey(int max_packets);
 
@@ -280,110 +263,30 @@ static int present_pp_frame(const pp_frame *pf)
     return 1;
 }
 
-/*
- * convert_frame_via_sws — the legacy swscale RGBA path, used only when the
- * decoder hands back an exotic pixel format evo_vdec can't map to pp_frame
- * (evo_vdec_receive() == 2), or when the product backend is inactive. Verbatim
- * from the tail of the old convert_frame_to_rgb().
- */
-static int convert_frame_via_sws(AVFrame *frame)
+static int pix_fmt_is_jpeg_yuv(enum AVPixelFormat fmt)
 {
-    if (!frame || frame->width <= 0 || frame->height <= 0) return 0;
-
-    {
-        static int s_sws_warned;
-        if (!s_sws_warned) {
-            const char *pn = av_get_pix_fmt_name((enum AVPixelFormat)frame->format);
-            char msg[80];
-            snprintf(msg, sizeof(msg), "slow path fmt=%s", pn ? pn : "?");
-            toast("CONVERT", msg);
-            s_sws_warned = 1;
-        }
-    }
-
-    if (video_frame_w != frame->width || video_frame_h != frame->height || video_rotate_pixels[0] == NULL) {
-        size_t need = (size_t)frame->width * (size_t)frame->height * 4u;
-
-        pthread_mutex_lock(&video_frame_mutex);
-
-        /* Grow-only: keep the existing slots when the new frame fits. */
-        if (need > video_rotate_slot_bytes || video_rotate_pixels[0] == NULL) {
-            for (int i = 0; i < VIDEO_ROTATE_BUFFERS; i++) {
-                evo_direct_mem_free(video_rotate_pixels[i]);
-                video_rotate_pixels[i] = NULL;
-            }
-            video_rotate_slot_bytes = 0;
-
-            for (int i = 0; i < VIDEO_ROTATE_BUFFERS; i++) {
-                video_rotate_pixels[i] = (uint32_t *)evo_direct_mem_alloc(need);
-                if (!video_rotate_pixels[i]) {
-                    for (int j = 0; j < i; j++) {
-                        evo_direct_mem_free(video_rotate_pixels[j]);
-                        video_rotate_pixels[j] = NULL;
-                    }
-                    video_frame_pixels = NULL;
-                    video_frame_loaded = 0;
-                    pthread_mutex_unlock(&video_frame_mutex);
-                    return 0;
-                }
-            }
-            video_rotate_slot_bytes = need;
-        }
-
-        video_frame_w = frame->width;
-        video_frame_h = frame->height;
-        video_rotate_index = 0;
-        video_frame_loaded = 0;
-
-        video_frame_pixels = video_rotate_pixels[0];
-        pthread_mutex_unlock(&video_frame_mutex);
-    }
-
-    /* Jelly5: per frame (cached), not once: a stream that changes its size or
-     * pixel format mid-way (a new SPS) otherwise read past the new frame's
-     * planes with the first frame's geometry. */
-    play_sws = sws_getCachedContext(
-        play_sws,
-        frame->width, frame->height, frame->format,
-        frame->width, frame->height, AV_PIX_FMT_RGBA,
-        SWS_BILINEAR, NULL, NULL, NULL
-    );
-    if (!play_sws) return 0;
-
-    int write_index = (video_rotate_index + 1) % VIDEO_ROTATE_BUFFERS;
-
-    uint8_t *dst_data[4] = {(uint8_t*)video_rotate_pixels[write_index], NULL, NULL, NULL};
-    int dst_linesize[4] = {video_frame_w * 4, 0, 0, 0};
-
-    sws_scale(play_sws, (const uint8_t * const*)frame->data,
-              frame->linesize, 0, frame->height,
-              dst_data, dst_linesize);
-
-    pthread_mutex_lock(&video_frame_mutex);
-    video_rotate_index = write_index;
-    video_frame_pixels = video_rotate_pixels[video_rotate_index];
-    video_frame_loaded = 1;
-    dbg_swaps++;
-    pthread_mutex_unlock(&video_frame_mutex);
-
-    return 1;
+    return fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_YUVJ422P ||
+           fmt == AV_PIX_FMT_YUVJ444P || fmt == AV_PIX_FMT_YUVJ440P ||
+           fmt == AV_PIX_FMT_YUVJ411P;
 }
 
+static int sws_cs_from_av(enum AVColorSpace spc, int h)
+{
+    switch (spc) {
+    case AVCOL_SPC_BT709:       return SWS_CS_ITU709;
+    case AVCOL_SPC_FCC:         return SWS_CS_FCC;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:   return SWS_CS_ITU601;
+    case AVCOL_SPC_SMPTE240M:   return SWS_CS_SMPTE240M;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:   return SWS_CS_BT2020;
+    default:                    return h >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601;
+    }
+}
 
 /*
- * Exotic pixel format -> planar 4:2:0 the renderer can actually show.
- * From EVO Player 9354813.
- *
- * evo_vdec_receive() returns 2 for anything pp_map_avframe does not recognise:
- * the frame decoded fine, it just is not one of YUV420P / NV12 / YUV420P10LE.
- * That used to fall through to convert_frame_via_sws(), which writes RGBA into
- * video_frame_pixels - a buffer nothing has read since the CPU presentation
- * path was removed in GL-4/GL-6. So those files decoded at full speed, the
- * clock ran, the position advanced, and the screen stayed black. A 10-bit
- * 4:4:4 H.264 file (profile 244, yuv444p10le) is the case that found it.
- *
- * 10-bit sources stay 10-bit (PP_FRAME_YUV420P10); only chroma resolution is
- * lost, which beats showing nothing.
+ * Exotic pixel format (or full-range SDR YUVJ420P) -> limited-range planar
+ * 4:2:0 the renderer can show. 10-bit sources stay 10-bit (PP_FRAME_YUV420P10).
  */
 static int convert_frame_to_pp420(AVFrame *frame, pp_frame *out)
 {
@@ -433,24 +336,42 @@ static int convert_frame_to_pp420(AVFrame *frame, pp_frame *out)
         video_sw420_index = 0;
     }
 
+    const int src_range = (frame->color_range == AVCOL_RANGE_JPEG ||
+                           pix_fmt_is_jpeg_yuv((enum AVPixelFormat)frame->format)) ? 1 : 0;
+    const int src_spc = (int)frame->colorspace;
+    const int src_trc = (int)frame->color_trc;
     if (!video_sw420_sws || video_sw420_w != w || video_sw420_h != h ||
-        video_sw420_fmt != frame->format) {
+        video_sw420_fmt != frame->format || video_sw420_range != src_range ||
+        video_sw420_spc != src_spc || video_sw420_trc != src_trc) {
         if (video_sw420_sws)
             sws_freeContext(video_sw420_sws);
+        const int sws_flags = ((int64_t)w * h <= 1920LL * 1088LL) ? SWS_BICUBIC : SWS_BILINEAR;
         video_sw420_sws = sws_getContext(w, h, (enum AVPixelFormat)frame->format,
                                          w, h, dst_fmt,
-                                         SWS_BILINEAR, NULL, NULL, NULL);
+                                         sws_flags, NULL, NULL, NULL);
         if (!video_sw420_sws)
             return 0;
+        const int src_cs = sws_cs_from_av(frame->colorspace, h);
+        const int is_rgb = desc && (desc->flags & AV_PIX_FMT_FLAG_RGB);
+        const int is_hdr = (frame->color_trc == AVCOL_TRC_SMPTE2084 ||
+                            frame->color_trc == AVCOL_TRC_ARIB_STD_B67);
+        const int dst_cs = is_rgb ? (is_hdr ? SWS_CS_BT2020 : SWS_CS_ITU709) : src_cs;
+        (void)sws_setColorspaceDetails(video_sw420_sws,
+                                       sws_getCoefficients(src_cs), src_range,
+                                       sws_getCoefficients(dst_cs), 0 /* limited/MPEG */,
+                                       0, 1 << 16, 1 << 16);
         video_sw420_w = w;
         video_sw420_h = h;
         video_sw420_fmt = frame->format;
+        video_sw420_range = src_range;
+        video_sw420_spc = src_spc;
+        video_sw420_trc = src_trc;
         {
             const char *sn = av_get_pix_fmt_name((enum AVPixelFormat)frame->format);
             const char *dn = av_get_pix_fmt_name(dst_fmt);
             char d[96];
-            snprintf(d, sizeof d, "%s -> %s (not a native format)",
-                     sn ? sn : "?", dn ? dn : "?");
+            snprintf(d, sizeof d, "%s -> %s (swscale range=%d->0)",
+                     sn ? sn : "?", dn ? dn : "?", src_range);
             pp_stage_bc("SWSCALE_420", d);
         }
     }
@@ -467,9 +388,9 @@ static int convert_frame_to_pp420(AVFrame *frame, pp_frame *out)
                   frame->linesize, 0, h, dst_data, dst_linesize) <= 0)
         return 0;
 
-    /* pp_map_avframe already filled width/height/pts_us/color_trc before it
-     * gave up on the format. */
+    /* pp_map_avframe already filled width/height/pts_us/color_trc/primaries/colorspace. */
     out->format = ten ? PP_FRAME_YUV420P10 : PP_FRAME_YUV420P;
+    out->color_range = AVCOL_RANGE_MPEG;
     out->planes[0] = dst_data[0];
     out->planes[1] = dst_data[1];
     out->planes[2] = dst_data[2];
@@ -479,8 +400,8 @@ static int convert_frame_to_pp420(AVFrame *frame, pp_frame *out)
     return 1;
 }
 
-/* Sized to the closed file's geometry, like play_sws. The plane ring stays:
- * it is grow-only, so a same-size re-open reuses it. */
+/* Sized to the closed file's geometry. The plane ring stays: it is grow-only,
+ * so a same-size re-open reuses it. */
 void evo_playback_release_sw_scaler(void)
 {
     if (video_sw420_sws) {
@@ -489,6 +410,7 @@ void evo_playback_release_sw_scaler(void)
     }
     video_sw420_w = video_sw420_h = 0;
     video_sw420_fmt = -1;
+    video_sw420_range = video_sw420_spc = video_sw420_trc = -1;
     /* Jelly5: called once the file is closed (pp_playback_on_file_close), so
      * nothing shows a retired set any more. */
     sw420_reap(NULL, NULL);
@@ -675,19 +597,13 @@ int decode_next_video_frame(void)
             }
 
 
-            /* jobs 3+4 — present. Always show something (skip = frozen). */
+            /* jobs 3+4 — present. */
             if (recv_ret == 1 && g_pp_pb.active) {
                 present_pp_frame(&pf);
-            } else {
+            } else if (recv_ret == 2 && g_pp_pb.active) {
                 AVFrame *af = (AVFrame *)evo_vdec_ffmpeg_avframe(g_vdec);
-                /* An exotic pixel format still has to reach the screen: bring
-                 * it down to planar 4:2:0 and present it like any other frame.
-                 * convert_frame_via_sws() only fills the legacy RGBA buffer,
-                 * which nothing has drawn since GL-4. */
-                if (recv_ret == 2 && g_pp_pb.active && convert_frame_to_pp420(af, &pf))
+                if (convert_frame_to_pp420(af, &pf))
                     present_pp_frame(&pf);
-                else
-                    convert_frame_via_sws(af);
             }
 
             /*

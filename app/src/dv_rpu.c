@@ -532,6 +532,16 @@ void dv_session_begin(void)
     pthread_mutex_unlock(&g_lock);
 }
 
+void dv_session_reset_ring(void)
+{
+    pthread_mutex_lock(&g_lock);
+    if (g_parser)
+        dv_parser_reset(g_parser);
+    memset(g_ring, 0, sizeof g_ring);
+    g_next = 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
 void dv_session_begin_probe(void)
 {
     dv_session_begin();
@@ -633,6 +643,7 @@ void dv_session_parse_au(const uint8_t *au, int size, int64_t pts_us)
 {
     if (!g_active || !g_parser || !au)
         return;
+    int saw_vcl = 0;
     for (int i = 0; i + 3 < size; i++) {
         if (au[i] || au[i + 1] || au[i + 2] != 1)
             continue;
@@ -643,7 +654,10 @@ void dv_session_parse_au(const uint8_t *au, int size, int64_t pts_us)
                 end = j;
                 break;
             }
-        if (((au[nal] >> 1) & 0x3f) == 62 && end - nal > 2) {
+        const int type = (au[nal] >> 1) & 0x3f;
+        if (type <= 31)
+            saw_vcl = 1;
+        if (type == 62 && end - nal > 2) {
             dv_params p;
             if (dv_rpu_parse(g_parser, au + nal + 2, end - nal - 2, &p) == 0) {
                 dv_store(pts_us, &p);
@@ -660,7 +674,8 @@ void dv_session_parse_au(const uint8_t *au, int size, int64_t pts_us)
         }
         i = end - 1;
     }
-    dv_session_no_rpu();
+    if (saw_vcl)
+        dv_session_no_rpu();
 }
 
 int dv_from_avdovi(const void *data, dv_params *out)

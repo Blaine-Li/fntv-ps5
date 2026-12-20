@@ -73,6 +73,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
+#include <libavutil/pixfmt.h>
 #include <libavutil/rational.h>
 
 #include "sce/sce_videodec2.h"
@@ -142,13 +143,13 @@ extern int      sceKernelConfiguredFlexibleMemorySize(size_t *);
  * a full 4K frame each (~12 MiB) was ~50 MB per decoder of margin nobody was
  * using. 8 keeps three spare slots beyond the deepest consumer.
  */
-#define FRAME_POOL_SLOTS            8
+#define FRAME_POOL_SLOTS            12
 
 #ifndef EVO_VDEC_REORDER_DEPTH
 #define EVO_VDEC_REORDER_DEPTH      4
 #endif
 #define RO_SLOTS   (EVO_VDEC_REORDER_DEPTH + 1)
-#define PTS_POOL   (EVO_VDEC_REORDER_DEPTH + (int)PIPELINE_BUFFER_COUNT + 8)
+#define PTS_POOL   (EVO_VDEC_REORDER_DEPTH + (int)PIPELINE_BUFFER_COUNT + 24)
 
 /* Resident decoder size. 4K AVC High covers the case native decode exists for
  * (4K H.264 that blows the software frame pool — e.g. the GTA trailer). */
@@ -579,6 +580,7 @@ struct dec_slot {
     size_t   frame_size;
     uint32_t max_w, max_h;
     uint32_t boot_w, boot_h;
+    int      boot_dpb;
     /* What the decoder was created with, so a seek can build it afresh on
      * the same memory (slot_renew_decoder). */
     SceVideodec2DecoderConfigInfo cfg;
@@ -594,6 +596,7 @@ static void slot_teardown(struct dec_slot *s)
 {
     uint32_t boot_w = s->boot_w;
     uint32_t boot_h = s->boot_h;
+    int      boot_dpb = s->boot_dpb;
     if (s->decoder) { sceVideodec2DeleteDecoder(s->decoder); s->decoder = NULL; }
     free_direct(s->frame_mem,   s->frame_start,   s->frame_pool);
     free_direct(s->input_mem,   s->input_start,   s->input_pool);
@@ -608,6 +611,7 @@ static void slot_teardown(struct dec_slot *s)
     memset(s, 0, sizeof *s);
     s->boot_w = boot_w;
     s->boot_h = boot_h;
+    s->boot_dpb = boot_dpb;
 }
 
 /*
@@ -847,6 +851,7 @@ static void probe_slot(nat_codec c, int w, int h, int required, unsigned sm)
         s->ready   = 1;
         s->boot_w  = s->max_w;
         s->boot_h  = s->max_h;
+        s->boot_dpb = s->cfg.max_dpb_frames;
         g_boot_any = 1;
         /* flex=cpu_map: the ONE flexible-memory allocation per slot
          * (sceKernelMapNamedFlexibleMemory, sized from the decoder's own
@@ -1046,6 +1051,7 @@ struct nat_slot {
     int      borrowed;         /* 1 = data points into the decoder frame     */
                                /*     pool (NV12 path), not owned - do not    */
                                /*     realloc or free it                     */
+    int      pool_slot;        /* frame_mem slot index when borrowed         */
     int      nv12;              /* 1 = data is straight NV12 (GL video path)  */
     int      is_10bit;          /* 1 = P010 format (10-bit NV12)              */
     int64_t  pts;
@@ -1069,12 +1075,18 @@ struct evo_vdec_native {
     unsigned dec_fails;
     unsigned frames_out;
     int      flushing;
+    int      eos_draining;  /* 1 while sceVideodec2Flush still has buffered frames */
+    int      drain_count;   /* guard against runaway Flush loops at EOF */
     int      fatal;
     int      nv12_out;      /* emit NV12 straight through (GL samples it), not I420 */
     int      first_valid_logged;
     int      first_err_logged;
     int      first_pic_err_logged;
-    int      color_trc;     /* AVColorTransferCharacteristic from demuxer */
+    int      color_trc;     /* AVColorTransferCharacteristic (demuxer or SPS VUI) */
+    int      color_primaries;
+    int      colorspace;
+    int      color_range;
+    int      last_out_slot[2]; /* last 2 borrowed frame_mem slots handed out */
 
     /*
      * Random-access state, for HEVC open-GOP streams.
@@ -1179,23 +1191,41 @@ static void blend_rows(uint8_t *plane, uint32_t pitch, uint32_t rows, uint32_t b
     }
 }
 
-static void blend_fields(const SceVideodec2OutputInfo *out, uint32_t pitch)
+static void blend_rows_16(uint16_t *plane, uint32_t pitch_bytes, uint32_t rows, uint32_t samples)
 {
+    const uint32_t stride = pitch_bytes / 2u;
+    for (uint32_t y = 0; y + 1u < rows; y++) {
+        uint16_t *row = plane + (size_t)y * stride;
+        const uint16_t *below = row + stride;
+        for (uint32_t x = 0; x < samples; x++)
+            row[x] = (uint16_t)(((uint32_t)row[x] + (uint32_t)below[x] + 1u) >> 1);
+    }
+}
+
+static void blend_fields(const SceVideodec2OutputInfo *out, uint32_t pitch, int is_10bit)
+{
+    if (is_10bit) {
+        uint16_t *luma = (uint16_t *)out->buffer;
+        blend_rows_16(luma, pitch, out->height, out->width);
+        blend_rows_16((uint16_t *)((uint8_t *)out->buffer + (size_t)pitch * out->height),
+                      pitch, (out->height + 1u) / 2u, out->width);
+        return;
+    }
     uint8_t *luma = (uint8_t *)out->buffer;
     blend_rows(luma, pitch, out->height, out->width);
     blend_rows(luma + (size_t)pitch * out->height, pitch, (out->height + 1u) / 2u, out->width);
 }
 
-static void ro_harvest(evo_vdec_native *n, const SceVideodec2OutputInfo *out)
+static int ro_harvest(evo_vdec_native *n, const SceVideodec2OutputInfo *out, int pool_slot)
 {
     struct nat_slot *s = NULL;
     for (int i = 0; i < RO_SLOTS; i++)
         if (!n->ro[i].used) { s = &n->ro[i]; break; }
     if (!s)
-        return;
+        return 0;
 
     if (!out->buffer)
-        return;
+        return 0;
 
     int is_10bit = 0;
     if (out->pitch_bytes)
@@ -1204,12 +1234,11 @@ static void ro_harvest(evo_vdec_native *n, const SceVideodec2OutputInfo *out)
         is_10bit = (n->desc->idx == NAT_HEVC10 || n->desc->idx == NAT_VP92);
     s->is_10bit = is_10bit;
 
-    if (out->picture_count == 2 && !is_10bit)
-        blend_fields(out, out->pitch_bytes ? out->pitch_bytes : out->pitch);
-
     uint32_t cw = out->pitch_bytes ? out->pitch_bytes : out->pitch;
     if (is_10bit && cw < out->pitch * 2u)
         cw = out->pitch * 2u;
+    if (out->picture_count == 2)
+        blend_fields(out, cw, is_10bit);
     const uint32_t codeh = out->height;                 /* MB-padded luma rows */
     const uint32_t dw = (n->disp_w && n->disp_w < out->width)  ? n->disp_w : out->width;
     const uint32_t dh = (n->disp_h && n->disp_h < out->height) ? n->disp_h : out->height;
@@ -1225,25 +1254,21 @@ static void ro_harvest(evo_vdec_native *n, const SceVideodec2OutputInfo *out)
     if (n->nv12_out || is_10bit) {
         /* NV12 path: the decoder already laid out contiguous NV12 (Y then the
          * interleaved UV plane) in the frame-pool slot it just wrote. Borrow
-         * that pointer instead of copying it into an owned buffer - the reorder
-         * window (<= RO_SLOTS frames) is far shorter than the FRAME_POOL_SLOTS
-         * cycle before the decoder reuses the slot, so it stays valid until the
-         * present consumes it. Saves ~62 MiB of heap (RO_SLOTS owned frames)
-         * and a ~12 MiB/frame memcpy - both matter at 4K under the fake-signed
-         * flexible-memory ceiling. The GL video shader samples NV12 directly. */
-        s->data     = (uint8_t *)out->buffer;
-        s->borrowed = 1;
-        s->nv12     = 1;
-        s->y_stride = cw;
-        s->c_stride = cw;              /* NV12: chroma row pitch == luma pitch */
-        s->u_off    = y_sz;
-        s->v_off    = y_sz;
+         * that pointer instead of copying it into an owned buffer. */
+        s->data      = (uint8_t *)out->buffer;
+        s->borrowed  = 1;
+        s->pool_slot = pool_slot;
+        s->nv12      = 1;
+        s->y_stride  = cw;
+        s->c_stride  = cw;              /* NV12: chroma row pitch == luma pitch */
+        s->u_off     = y_sz;
+        s->v_off     = y_sz;
     } else {
         if (s->borrowed) { s->data = NULL; s->cap = 0; s->borrowed = 0; }
         if (s->cap < need) {
             uint8_t *g = (uint8_t *)realloc(s->data, need);
             if (!g)
-                return;
+                return 0;
             s->data = g;
             s->cap  = need;
         }
@@ -1264,11 +1289,12 @@ static void ro_harvest(evo_vdec_native *n, const SceVideodec2OutputInfo *out)
             }
         }
 
-        s->nv12     = 0;
-        s->y_stride = cw;
-        s->c_stride = cstride;
-        s->u_off    = y_sz;
-        s->v_off    = y_sz + c_sz;
+        s->pool_slot = -1;
+        s->nv12      = 0;
+        s->y_stride  = cw;
+        s->c_stride  = cstride;
+        s->u_off     = y_sz;
+        s->v_off     = y_sz + c_sz;
     }
 
     s->coded_h  = codeh;
@@ -1277,6 +1303,7 @@ static void ro_harvest(evo_vdec_native *n, const SceVideodec2OutputInfo *out)
     s->pts      = pts_take(n);
     s->used     = 1;
     n->ro_count++;
+    return 1;
 }
 
 /*
@@ -1354,19 +1381,23 @@ static int drop_undecodable_leading(evo_vdec_native *n, const uint8_t *au, int s
     return 0;
 }
 
-/* Minimal RBSP bit reader for parameter-set IDs: skips emulation prevention
- * bytes (00 00 03), reads past the end as zeros. */
-typedef struct { const uint8_t *p; int n, byte, bit, zeros; } ps_bits;
+/* Minimal RBSP bit reader for parameter sets: skips emulation prevention
+ * bytes (00 00 03), reads past the end as zeros and latches err. */
+typedef struct { const uint8_t *p; int n, byte, bit, zeros, err; } ps_bits;
 
 static int ps_bit(ps_bits *b)
 {
-    if (b->byte >= b->n)
+    if (b->byte >= b->n) {
+        b->err = 1;
         return 0;
+    }
     if (b->bit == 0 && b->zeros >= 2 && b->p[b->byte] == 3) {   /* emulation prevention */
         b->byte++;
         b->zeros = 0;
-        if (b->byte >= b->n)
+        if (b->byte >= b->n) {
+            b->err = 1;
             return 0;
+        }
     }
     const int v = (b->p[b->byte] >> (7 - b->bit)) & 1;
     if (++b->bit == 8) {
@@ -1388,16 +1419,37 @@ static unsigned ps_u(ps_bits *b, int n)
 static unsigned ps_ue(ps_bits *b)
 {
     int lz = 0;
-    while (lz < 31 && !ps_bit(b))
+    while (lz < 31 && !ps_bit(b) && !b->err)
         lz++;
+    if (lz >= 31) {
+        b->err = 1;
+        return 0;
+    }
     return ((1u << lz) - 1) + ps_u(b, lz);
+}
+
+static void hevc_skip_ptl(ps_bits *b, unsigned subs)
+{
+    ps_u(b, 32); ps_u(b, 32); ps_u(b, 32);       /* general PTL, 96 bits */
+    unsigned prof[8] = {0}, lvl[8] = {0};
+    for (unsigned i = 0; i < subs && i < 8; i++) {
+        prof[i] = ps_u(b, 1);
+        lvl[i]  = ps_u(b, 1);
+    }
+    if (subs > 0)
+        for (unsigned i = subs; i < 8; i++)
+            ps_u(b, 2);
+    for (unsigned i = 0; i < subs && i < 8; i++) {
+        if (prof[i]) { ps_u(b, 32); ps_u(b, 32); ps_u(b, 24); }   /* 88 bits */
+        if (lvl[i])  ps_u(b, 8);
+    }
 }
 
 /* The ID a VPS (32), SPS (33) or PPS (34) defines; payload = after the NAL
  * header. */
 static unsigned hevc_ps_id(int type, const uint8_t *payload, int len)
 {
-    ps_bits b = { payload, len, 0, 0, 0 };
+    ps_bits b = { payload, len, 0, 0, 0, 0 };
     if (type == 32)
         return ps_u(&b, 4);
     if (type == 34)
@@ -1407,19 +1459,7 @@ static unsigned hevc_ps_id(int type, const uint8_t *payload, int len)
     ps_u(&b, 4);
     const unsigned subs = ps_u(&b, 3);
     ps_u(&b, 1);
-    ps_u(&b, 32); ps_u(&b, 32); ps_u(&b, 32);       /* general PTL, 96 bits */
-    unsigned prof[8] = {0}, lvl[8] = {0};
-    for (unsigned i = 0; i < subs; i++) {
-        prof[i] = ps_u(&b, 1);
-        lvl[i]  = ps_u(&b, 1);
-    }
-    if (subs > 0)
-        for (unsigned i = subs; i < 8; i++)
-            ps_u(&b, 2);
-    for (unsigned i = 0; i < subs; i++) {
-        if (prof[i]) { ps_u(&b, 32); ps_u(&b, 32); ps_u(&b, 24); }   /* 88 bits */
-        if (lvl[i])  ps_u(&b, 8);
-    }
+    hevc_skip_ptl(&b, subs);
     return ps_ue(&b);
 }
 
@@ -1447,30 +1487,111 @@ static unsigned hevc_ps_id(int type, const uint8_t *payload, int len)
  */
 #define AU_MAX_NALS 512
 
+static int hevc_copy_emit(uint8_t *dst, const uint8_t *au,
+                          const int *sc_at, const int *nal_at, const int *end_at,
+                          const uint32_t *key, int count, int *stripped, int *dups)
+{
+    int o = 0;
+    for (int k = 0; k < count; k++) {
+        const int type = (au[nal_at[k]] >> 1) & 0x3f;
+        if (type >= 48) {
+            (*stripped)++;
+            continue;
+        }
+        if (key[k]) {
+            int replaced = 0;
+            for (int m = k + 1; m < count && !replaced; m++)
+                replaced = key[m] == key[k];
+            if (replaced) {
+                (*dups)++;
+                continue;
+            }
+        }
+        memcpy(dst + o, au + sc_at[k], (size_t)(end_at[k] - sc_at[k]));
+        o += end_at[k] - sc_at[k];
+    }
+    return o;
+}
+
+static int hevc_copy_stream_strip(uint8_t *dst, const uint8_t *au, int size,
+                                  int first_sc, int first_nal, int *stripped)
+{
+    int o = 0, sc = first_sc, nal = first_nal;
+    while (nal < size) {
+        int next_sc = size, next_nal = -1;
+        for (int j = nal; j + 3 <= size; j++) {
+            if (au[j] == 0 && au[j + 1] == 0 && au[j + 2] == 1) {
+                next_sc  = (j > nal && au[j - 1] == 0) ? j - 1 : j;
+                next_nal = j + 3;
+                break;
+            }
+        }
+        const int type = (au[nal] >> 1) & 0x3f;
+        if (type >= 48)
+            (*stripped)++;
+        else {
+            memcpy(dst + o, au + sc, (size_t)(next_sc - sc));
+            o += next_sc - sc;
+        }
+        if (next_nal < 0)
+            break;
+        sc = next_sc;
+        nal = next_nal;
+    }
+    return o;
+}
+
 /* noinline (EVO Player 27af45d): inlined, its 6 KB of arrays sat in decode_one's frame. */
 __attribute__((noinline)) static int hevc_copy_base_layer(uint8_t *dst, const uint8_t *au, int size, int *stripped,
                                 int *dups)
 {
-    int sc_at[AU_MAX_NALS], nal_at[AU_MAX_NALS], end_at[AU_MAX_NALS];
-    uint32_t key[AU_MAX_NALS];
-    int count = 0;
+    int sc_s[AU_MAX_NALS], nal_s[AU_MAX_NALS], end_s[AU_MAX_NALS];
+    uint32_t key_s[AU_MAX_NALS];
+    int *sc_at = sc_s, *nal_at = nal_s, *end_at = end_s;
+    uint32_t *key = key_s;
+    int cap = AU_MAX_NALS, heap = 0, count = 0;
     *stripped = 0;
     *dups = 0;
 
-    int sc = -1, nal = -1;
+    int first_sc = -1, first_nal = -1;
     for (int i = 0; i + 3 <= size; i++) {
         if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1) {
-            sc = (i > 0 && au[i - 1] == 0) ? i - 1 : i;
-            nal = i + 3;
+            first_sc = (i > 0 && au[i - 1] == 0) ? i - 1 : i;
+            first_nal = i + 3;
             break;
         }
     }
-    if (nal < 0) {                          /* not Annex B: pass through */
+    if (first_nal < 0) {                    /* not Annex B: pass through */
         memcpy(dst, au, (size_t)size);
         return size;
     }
     /* Pass 1: where each NAL unit is, and a key for each parameter set. */
-    while (nal < size && count < AU_MAX_NALS) {
+    int sc = first_sc, nal = first_nal;
+    while (nal < size) {
+        if (count >= cap) {
+            if (cap >= 16384) {             /* pathological AU: stream-strip >= 48 */
+                if (heap) { free(sc_at); free(nal_at); free(end_at); free(key); }
+                return hevc_copy_stream_strip(dst, au, size, first_sc, first_nal, stripped);
+            }
+            const int ncap = cap * 2;
+            int *nsc = (int *)malloc((size_t)ncap * sizeof(int));
+            int *nnal = (int *)malloc((size_t)ncap * sizeof(int));
+            int *nend = (int *)malloc((size_t)ncap * sizeof(int));
+            uint32_t *nkey = (uint32_t *)malloc((size_t)ncap * sizeof(uint32_t));
+            if (!nsc || !nnal || !nend || !nkey) {
+                free(nsc); free(nnal); free(nend); free(nkey);
+                if (heap) { free(sc_at); free(nal_at); free(end_at); free(key); }
+                return hevc_copy_stream_strip(dst, au, size, first_sc, first_nal, stripped);
+            }
+            memcpy(nsc, sc_at, (size_t)count * sizeof(int));
+            memcpy(nnal, nal_at, (size_t)count * sizeof(int));
+            memcpy(nend, end_at, (size_t)count * sizeof(int));
+            memcpy(nkey, key, (size_t)count * sizeof(uint32_t));
+            if (heap) { free(sc_at); free(nal_at); free(end_at); free(key); }
+            sc_at = nsc; nal_at = nnal; end_at = nend; key = nkey;
+            cap = ncap;
+            heap = 1;
+        }
         int next_sc = size, next_nal = -1;
         for (int j = nal; j + 3 <= size; j++) {
             if (au[j] == 0 && au[j + 1] == 0 && au[j + 2] == 1) {
@@ -1495,32 +1616,46 @@ __attribute__((noinline)) static int hevc_copy_base_layer(uint8_t *dst, const ui
         sc  = next_sc;
         nal = next_nal;
     }
-    if (count == AU_MAX_NALS && nal < size) {   /* pathological: copy untouched */
-        memcpy(dst, au, (size_t)size);
-        return size;
-    }
-    /* Pass 2: copy what the decoder should see. */
-    int o = 0;
-    for (int k = 0; k < count; k++) {
-        const int type = (au[nal_at[k]] >> 1) & 0x3f;
-        if (type >= 48) {
-            (*stripped)++;
-            continue;
-        }
-        if (key[k]) {
-            int replaced = 0;
-            for (int m = k + 1; m < count && !replaced; m++)
-                replaced = key[m] == key[k];
-            if (replaced) {
-                (*dups)++;
-                continue;
-            }
-        }
-        memcpy(dst + o, au + sc_at[k], (size_t)(end_at[k] - sc_at[k]));
-        o += end_at[k] - sc_at[k];
-    }
+    const int o = hevc_copy_emit(dst, au, sc_at, nal_at, end_at, key, count, stripped, dups);
+    if (heap) { free(sc_at); free(nal_at); free(end_at); free(key); }
     return o;
 }
+
+static int frame_slot_of(const evo_vdec_native *n, const void *buf)
+{
+    if (!buf || !n->frame_mem || n->frame_size == 0)
+        return -1;
+    const uintptr_t base = (uintptr_t)n->frame_mem;
+    const uintptr_t p = (uintptr_t)buf;
+    const size_t total = n->frame_size * FRAME_POOL_SLOTS;
+    if (p < base || p >= base + total)
+        return -1;
+    return (int)((p - base) / n->frame_size);
+}
+
+static int slot_in_use(const evo_vdec_native *n, int cand)
+{
+    if (cand == n->last_out_slot[0] || cand == n->last_out_slot[1])
+        return 1;
+    for (int i = 0; i < RO_SLOTS; i++)
+        if (n->ro[i].used && n->ro[i].borrowed && n->ro[i].pool_slot == cand)
+            return 1;
+    return 0;
+}
+
+static unsigned pick_frame_slot(evo_vdec_native *n)
+{
+    for (unsigned k = 0; k < FRAME_POOL_SLOTS; k++) {
+        const unsigned cand = (n->au_ring + k) % FRAME_POOL_SLOTS;
+        if (!slot_in_use(n, (int)cand))
+            return cand;
+    }
+    return n->au_ring % FRAME_POOL_SLOTS;
+}
+
+/* Forward declaration: in-band SPS/PPS inspection inside decode_one. */
+extern int evo_vdec_tiled_declined;
+static int hevc_au_check_inband(evo_vdec_native *n, const uint8_t *au, int size);
 
 /* `present` == 0 for a VP9 hidden (alt-ref / show_frame=0) coded frame: the
  * decoder still needs it for reference, but its output must not be paired to a
@@ -1546,7 +1681,7 @@ static int decode_one(evo_vdec_native *n, const uint8_t *au, int size,
 #endif
 
     unsigned islot = n->au_ring % PIPELINE_BUFFER_COUNT;
-    unsigned fslot = n->au_ring % FRAME_POOL_SLOTS;
+    unsigned fslot = pick_frame_slot(n);
     n->au_ring++;
 
     uint8_t *slot_mem = n->input_mem + (size_t)islot * INPUT_SLOT_BYTES;
@@ -1561,6 +1696,12 @@ static int decode_one(evo_vdec_native *n, const uint8_t *au, int size,
         }
         if (size <= 0)
             return 0;
+        if (!n->first_valid_logged && hevc_au_check_inband(n, slot_mem, size)) {
+            evo_vdec_tiled_declined = 1;
+            n->fatal = 1;
+            g_pb_decode_fatal = 1;
+            return -1;
+        }
     } else {
         memcpy(slot_mem, au, (size_t)size);
     }
@@ -1649,10 +1790,10 @@ static int decode_one(evo_vdec_native *n, const uint8_t *au, int size,
                 char t[96];
                 int len = 0, nn = 0;
                 for (int i = 0; i + 4 < size && nn < 16 && len < (int)sizeof t - 6; i++) {
-                    if (au[i] || au[i + 1]) continue;
-                    int pl = au[i + 2] == 1 ? i + 3 : (au[i + 2] == 0 && au[i + 3] == 1) ? i + 4 : -1;
+                    if (slot_mem[i] || slot_mem[i + 1]) continue;
+                    int pl = slot_mem[i + 2] == 1 ? i + 3 : (slot_mem[i + 2] == 0 && slot_mem[i + 3] == 1) ? i + 4 : -1;
                     if (pl < 0 || pl >= size) continue;
-                    len += snprintf(t + len, sizeof t - len, "%d,", (au[pl] >> 1) & 0x3f);
+                    len += snprintf(t + len, sizeof t - len, "%d,", (slot_mem[pl] >> 1) & 0x3f);
                     nn++;
                     i = pl;
                 }
@@ -1677,8 +1818,10 @@ static int decode_one(evo_vdec_native *n, const uint8_t *au, int size,
     if (out.valid && out.picture_count) {
         n->since_flush_out++;
         if (present) {
-            n->frames_out++;
-            ro_harvest(n, &out);
+            if (ro_harvest(n, &out, frame_slot_of(n, out.buffer)))
+                n->frames_out++;
+            else
+                (void)pts_take(n);   /* keep pts_pool 1:1 with emitted frames */
         }
         /* hidden VP9 frame produced an output: consume it silently */
     }
@@ -1690,9 +1833,10 @@ static int decode_one(evo_vdec_native *n, const uint8_t *au, int size,
 
 static void drain_decoder(evo_vdec_native *n)
 {
-    for (int guard = 0; guard < 64; guard++) {
-        unsigned slot = n->au_ring % FRAME_POOL_SLOTS;
+    while (n->eos_draining && n->ro_count < RO_SLOTS && n->drain_count < 64) {
+        unsigned slot = pick_frame_slot(n);
         n->au_ring++;
+        n->drain_count++;
 
         SceVideodec2FrameBuffer fb;
         SceVideodec2OutputInfo  out;
@@ -1706,14 +1850,17 @@ static void drain_decoder(evo_vdec_native *n)
         const int64_t wd = nwd_enter("Flush", NWD_DECODE_MS);
         const int frc = sceVideodec2Flush(n->dec, &fb, &out);
         nwd_leave(wd);
-        if (frc != 0)
+        if (frc != 0 || !(out.valid && out.picture_count)) {
+            n->eos_draining = 0;
             break;
-        if (!(out.valid && out.picture_count))
-            break;
-        ro_harvest(n, &out);
-        if (n->ro_count >= RO_SLOTS - 1)
-            break;
+        }
+        if (ro_harvest(n, &out, frame_slot_of(n, out.buffer)))
+            n->frames_out++;
+        else
+            (void)pts_take(n);
     }
+    if (n->drain_count >= 64)
+        n->eos_draining = 0;
 }
 
 /* (Re)create the Annex-B bitstream filter from the stored params. Called at
@@ -1789,7 +1936,7 @@ int evo_vdec_tiled_declined = 0;
  * the tile grid when set. */
 static int hevc_pps_tiles(const uint8_t *payload, int len, unsigned *cols, unsigned *rows)
 {
-    ps_bits b = { payload, len, 0, 0, 0 };
+    ps_bits b = { payload, len, 0, 0, 0, 0 };
     ps_ue(&b); ps_ue(&b);                 /* pps id, sps id */
     ps_u(&b, 1); ps_u(&b, 1);             /* dependent slices, output flag */
     ps_u(&b, 3);                          /* num_extra_slice_header_bits */
@@ -1802,31 +1949,89 @@ static int hevc_pps_tiles(const uint8_t *payload, int len, unsigned *cols, unsig
     ps_ue(&b); ps_ue(&b);                 /* cb / cr qp offset (se) */
     ps_u(&b, 1); ps_u(&b, 1); ps_u(&b, 1); /* slice chroma qp, weighted pred / bipred */
     ps_u(&b, 1);                          /* transquant bypass */
-    if (!ps_u(&b, 1))
+    if (!ps_u(&b, 1) || b.err)
         return 0;
     ps_u(&b, 1);                          /* entropy_coding_sync */
-    *cols = ps_ue(&b) + 1;
-    *rows = ps_ue(&b) + 1;
+    const unsigned tc = ps_ue(&b) + 1;
+    const unsigned tr = ps_ue(&b) + 1;
+    if (b.err)
+        return 0;
+    *cols = tc;
+    *rows = tr;
     return 1;
 }
 
-/* sps_max_dec_pic_buffering_minus1[i] + 1 from an HEVC SPS (payload after NAL header). */
-static int hevc_sps_max_dpb(const uint8_t *payload, int len)
+typedef struct {
+    int max_dpb;
+    int color_trc;
+    int color_primaries;
+    int colorspace;
+    int color_range;   /* 0 unspec, 1 MPEG/limited, 2 JPEG/full */
+} hevc_sps_info;
+
+static void hevc_skip_scaling_list(ps_bits *b)
 {
-    ps_bits b = { payload, len, 0, 0, 0 };
+    for (int size_id = 0; size_id < 4 && !b->err; size_id++) {
+        const int step = (size_id == 3) ? 3 : 1;
+        for (int mat = 0; mat < 6 && !b->err; mat += step) {
+            if (!ps_u(b, 1)) {                 /* pred_mode_flag */
+                ps_ue(b);                      /* pred_matrix_id_delta */
+            } else {
+                const int coef_num = (1 << (4 + (size_id << 1))) > 64
+                                         ? 64 : (1 << (4 + (size_id << 1)));
+                if (size_id > 1)
+                    ps_ue(b);                  /* dc_coef_minus8 (se) */
+                for (int i = 0; i < coef_num && !b->err; i++)
+                    ps_ue(b);                  /* delta_coef (se) */
+            }
+        }
+    }
+}
+
+static void hevc_skip_st_rps(ps_bits *b, unsigned idx, unsigned *num_delta_pocs)
+{
+    const unsigned pred = idx ? ps_u(b, 1) : 0;
+    if (pred) {
+        ps_u(b, 1);                            /* delta_rps_sign */
+        ps_ue(b);                              /* abs_delta_rps_minus1 */
+        const unsigned ref = num_delta_pocs[idx - 1];
+        if (ref > 32) { b->err = 1; return; }
+        unsigned cnt = 0;
+        for (unsigned j = 0; j <= ref && !b->err; j++) {
+            const unsigned used = ps_u(b, 1);
+            const unsigned use_delta = used ? 1u : ps_u(b, 1);
+            if (use_delta)
+                cnt++;
+        }
+        num_delta_pocs[idx] = cnt;
+    } else {
+        const unsigned num_neg = ps_ue(b);
+        const unsigned num_pos = ps_ue(b);
+        if (num_neg > 16 || num_pos > 16 || num_neg + num_pos > 32) {
+            b->err = 1;
+            return;
+        }
+        for (unsigned i = 0; i < num_neg && !b->err; i++) {
+            ps_ue(b); ps_u(b, 1);
+        }
+        for (unsigned i = 0; i < num_pos && !b->err; i++) {
+            ps_ue(b); ps_u(b, 1);
+        }
+        num_delta_pocs[idx] = num_neg + num_pos;
+    }
+}
+
+/* Parse sps_max_dec_pic_buffering and VUI color metadata from an HEVC SPS
+ * (payload after the 2-byte NAL header). */
+static hevc_sps_info hevc_sps_parse_info(const uint8_t *payload, int len)
+{
+    hevc_sps_info info;
+    memset(&info, 0, sizeof info);
+    ps_bits b = { payload, len, 0, 0, 0, 0 };
     ps_u(&b, 4);                                 /* vps_id */
     const unsigned max_sub = ps_u(&b, 3);        /* sps_max_sub_layers_minus1 */
     ps_u(&b, 1);                                 /* temporal_id_nesting_flag */
-    /* profile_tier_level(1, max_sub) */
-    ps_u(&b, 2); ps_u(&b, 1); ps_u(&b, 5);
-    ps_u(&b, 32);
-    ps_u(&b, 24); ps_u(&b, 24);                  /* 48 constraint bits */
-    ps_u(&b, 8);                                 /* general_level_idc */
-    for (unsigned i = 0; i < max_sub; i++)
-        ps_u(&b, 2);                             /* sub_layer_profile/level_present */
-    if (max_sub > 0)
-        for (unsigned i = max_sub; i < 8; i++)
-            ps_u(&b, 2);
+    hevc_skip_ptl(&b, max_sub);                  /* profile_tier_level(1, max_sub) */
     ps_ue(&b);                                   /* sps_id */
     if (ps_ue(&b) == 3)                          /* chroma_format_idc */
         ps_u(&b, 1);                             /* separate_colour_plane_flag */
@@ -1835,34 +2040,128 @@ static int hevc_sps_max_dpb(const uint8_t *payload, int len)
         ps_ue(&b); ps_ue(&b); ps_ue(&b); ps_ue(&b);
     }
     ps_ue(&b); ps_ue(&b);                        /* bit_depth luma/chroma */
-    ps_ue(&b);                                   /* log2_max_pic_order_cnt_lsb_minus4 */
+    const unsigned log2_max_poc_lsb = ps_ue(&b) + 4;
     const unsigned sub_ord = ps_u(&b, 1);
     unsigned max_dpb = 0;
-    for (unsigned i = sub_ord ? 0 : max_sub; i <= max_sub; i++) {
+    for (unsigned i = sub_ord ? 0 : max_sub; i <= max_sub && !b.err; i++) {
         const unsigned dpb = ps_ue(&b) + 1;
         ps_ue(&b); ps_ue(&b);                    /* reorder, latency */
         if (dpb > max_dpb)
             max_dpb = dpb;
     }
-    return (int)max_dpb;
+    if (b.err)
+        return info;
+    info.max_dpb = (int)max_dpb;
+
+    if (log2_max_poc_lsb > 16)
+        return info;
+    ps_ue(&b); ps_ue(&b);                        /* log2_min/diff luma cb */
+    ps_ue(&b); ps_ue(&b);                        /* log2_min/diff luma tb */
+    ps_ue(&b); ps_ue(&b);                        /* max_transform_hierarchy_depth inter/intra */
+    if (ps_u(&b, 1) && ps_u(&b, 1))              /* scaling_list_enabled & present */
+        hevc_skip_scaling_list(&b);
+    ps_u(&b, 1); ps_u(&b, 1);                    /* amp_enabled, sao_enabled */
+    if (ps_u(&b, 1)) {                           /* pcm_enabled_flag */
+        ps_u(&b, 4); ps_u(&b, 4);
+        ps_ue(&b); ps_ue(&b);
+        ps_u(&b, 1);
+    }
+    const unsigned num_rps = ps_ue(&b);
+    if (num_rps > 64 || b.err)
+        return info;
+    unsigned num_delta_pocs[64];
+    memset(num_delta_pocs, 0, sizeof num_delta_pocs);
+    for (unsigned i = 0; i < num_rps && !b.err; i++)
+        hevc_skip_st_rps(&b, i, num_delta_pocs);
+    if (ps_u(&b, 1)) {                           /* long_term_ref_pics_present */
+        const unsigned num_lt = ps_ue(&b);
+        if (num_lt > 32 || b.err)
+            return info;
+        for (unsigned i = 0; i < num_lt && !b.err; i++) {
+            ps_u(&b, (int)log2_max_poc_lsb);
+            ps_u(&b, 1);
+        }
+    }
+    ps_u(&b, 1); ps_u(&b, 1);                    /* temporal_mvp, strong_intra_smoothing */
+    if (!ps_u(&b, 1) || b.err)                   /* vui_parameters_present_flag */
+        return info;
+    if (ps_u(&b, 1)) {                           /* aspect_ratio_info_present */
+        if (ps_u(&b, 8) == 255) {
+            ps_u(&b, 16); ps_u(&b, 16);
+        }
+    }
+    if (ps_u(&b, 1))                             /* overscan_info_present */
+        ps_u(&b, 1);
+    if (ps_u(&b, 1)) {                           /* video_signal_type_present */
+        ps_u(&b, 3);                             /* video_format */
+        const int full = (int)ps_u(&b, 1);       /* video_full_range_flag */
+        const int cdesc = (int)ps_u(&b, 1);      /* colour_description_present */
+        if (!b.err)
+            info.color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+        if (cdesc) {
+            const int prim = (int)ps_u(&b, 8);
+            const int trc  = (int)ps_u(&b, 8);
+            const int spc  = (int)ps_u(&b, 8);
+            if (!b.err) {
+                info.color_primaries = prim;
+                info.color_trc       = trc;
+                info.colorspace      = spc;
+            }
+        }
+    }
+    return info;
 }
 
-static int hevc_extradata_max_dpb(const uint8_t *x, int n)
+static void merge_sps_info(hevc_sps_info *dst, const hevc_sps_info *src)
 {
-    if (!x || n < 4)
-        return 0;
-    if (x[0] == 0 && x[1] == 0 && (x[2] == 1 || (x[2] == 0 && x[3] == 1))) {
-        for (int i = 0; i + 4 < n; i++) {
-            if (x[i] || x[i + 1] || x[i + 2] != 1)
-                continue;
-            const int nal = i + 3;
-            if (((x[nal] >> 1) & 0x3f) == 33)
-                return hevc_sps_max_dpb(x + nal + 2, n - nal - 2);
+    if (src->max_dpb > dst->max_dpb)
+        dst->max_dpb = src->max_dpb;
+    if (!dst->color_trc && src->color_trc)
+        dst->color_trc = src->color_trc;
+    if (!dst->color_primaries && src->color_primaries)
+        dst->color_primaries = src->color_primaries;
+    if (!dst->colorspace && src->colorspace)
+        dst->colorspace = src->colorspace;
+    if (!dst->color_range && src->color_range)
+        dst->color_range = src->color_range;
+}
+
+/* Find end of the NAL starting at `nal` inside an Annex-B buffer. */
+static int annexb_nal_end(const uint8_t *x, int n, int nal, int *next_nal)
+{
+    for (int j = nal; j + 3 <= n; j++) {
+        if (x[j] == 0 && x[j + 1] == 0 && x[j + 2] == 1) {
+            *next_nal = j + 3;
+            return (j > nal && x[j - 1] == 0) ? j - 1 : j;
         }
-        return 0;
+    }
+    *next_nal = -1;
+    return n;
+}
+
+static hevc_sps_info hevc_extradata_info(const uint8_t *x, int n)
+{
+    hevc_sps_info out;
+    memset(&out, 0, sizeof out);
+    if (!x || n < 4)
+        return out;
+    if (x[0] == 0 && x[1] == 0 && (x[2] == 1 || (x[2] == 0 && x[3] == 1))) {
+        int nal = (x[2] == 1) ? 3 : 4;
+        while (nal < n) {
+            int next_nal = -1;
+            const int end = annexb_nal_end(x, n, nal, &next_nal);
+            if (((x[nal] >> 1) & 0x3f) == 33 && end - nal > 2) {
+                const hevc_sps_info s = hevc_sps_parse_info(x + nal + 2, end - nal - 2);
+                merge_sps_info(&out, &s);
+            }
+            if (next_nal < 0)
+                break;
+            nal = next_nal;
+        }
+        return out;
     }
     if (n < 23)
-        return 0;
+        return out;
     int pos = 23;
     const int arrays = x[22];
     for (int a = 0; a < arrays && pos + 3 <= n; a++) {
@@ -1873,36 +2172,36 @@ static int hevc_extradata_max_dpb(const uint8_t *x, int n)
             const int len = (x[pos] << 8) | x[pos + 1];
             pos += 2;
             if (pos + len > n)
-                return 0;
-            if (type == 33 && len > 2)
-                return hevc_sps_max_dpb(x + pos + 2, len - 2);
+                return out;
+            if (type == 33 && len > 2) {
+                const hevc_sps_info s = hevc_sps_parse_info(x + pos + 2, len - 2);
+                merge_sps_info(&out, &s);
+            }
             pos += len;
         }
     }
-    return 0;
+    return out;
 }
 
 /*
  * Whether an HEVC stream codes its pictures in tiles, from the PPS in its
  * extradata (hvcC, or Annex B).
- *
- * sceVideodec2 as configured here does not decode tiled pictures: a UHD
- * Blu-ray remux in 4x3 tiles (hardware 2026-10-01) came out as twelve boxes
- * of scrambled colour, or not at all - every AU refused with 0x811d0303 from
- * the first full-size picture on. Such a stream goes to the software decoder
- * from the start rather than failing part-way in.
  */
 static int hevc_extradata_tiles(const uint8_t *x, int n, unsigned *cols, unsigned *rows)
 {
     if (!x || n < 4)
         return 0;
     if (x[0] == 0 && x[1] == 0 && (x[2] == 1 || (x[2] == 0 && x[3] == 1))) {
-        for (int i = 0; i + 4 < n; i++) {
-            if (x[i] || x[i + 1] || x[i + 2] != 1)
-                continue;
-            const int nal = i + 3;
-            if (((x[nal] >> 1) & 0x3f) == 34 && hevc_pps_tiles(x + nal + 2, n - nal - 2, cols, rows))
+        int nal = (x[2] == 1) ? 3 : 4;
+        while (nal < n) {
+            int next_nal = -1;
+            const int end = annexb_nal_end(x, n, nal, &next_nal);
+            if (((x[nal] >> 1) & 0x3f) == 34 && end - nal > 2 &&
+                hevc_pps_tiles(x + nal + 2, end - nal - 2, cols, rows))
                 return 1;
+            if (next_nal < 0)
+                break;
+            nal = next_nal;
         }
         return 0;
     }
@@ -1927,6 +2226,60 @@ static int hevc_extradata_tiles(const uint8_t *x, int n, unsigned *cols, unsigne
     return 0;
 }
 
+/* Inspect in-band HEVC SPS/PPS before the first decoded frame: detects tiled
+ * Live TV/TS streams missing PPS in extradata, and fills missing VUI color info. */
+static int hevc_au_check_inband(evo_vdec_native *n, const uint8_t *au, int size)
+{
+    int nal = -1;
+    for (int i = 0; i + 3 <= size; i++) {
+        if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1) {
+            nal = i + 3;
+            break;
+        }
+    }
+    while (nal >= 0 && nal < size) {
+        int next_nal = -1;
+        const int end = annexb_nal_end(au, size, nal, &next_nal);
+        const int type = (au[nal] >> 1) & 0x3f;
+        if (type == 33 && end - nal > 2 && (!n->color_trc || !n->color_range)) {
+            const hevc_sps_info s = hevc_sps_parse_info(au + nal + 2, end - nal - 2);
+            if (!n->color_trc && s.color_trc)
+                n->color_trc = s.color_trc;
+            if (!n->color_primaries && s.color_primaries)
+                n->color_primaries = s.color_primaries;
+            if (!n->colorspace && s.colorspace)
+                n->colorspace = s.colorspace;
+            if (!n->color_range && s.color_range)
+                n->color_range = s.color_range;
+        } else if (type == 34 && !g_tune.tiles_hw && end - nal > 2) {
+            unsigned cols = 0, rows = 0;
+            if (hevc_pps_tiles(au + nal + 2, end - nal - 2, &cols, &rows)) {
+                note("EVO vdec native: HEVC in-band PPS uses %ux%u tiles -> software decoder", cols, rows);
+                return 1;
+            }
+        }
+        nal = next_nal;
+    }
+    return 0;
+}
+
+static int pix_fmt_is_420_or_unknown(int fmt)
+{
+    switch (fmt) {
+    case AV_PIX_FMT_NONE:
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUVJ420P:
+    case AV_PIX_FMT_NV12:
+    case AV_PIX_FMT_YUV420P10LE:
+    case AV_PIX_FMT_YUV420P10BE:
+    case AV_PIX_FMT_P010LE:
+    case AV_PIX_FMT_P010BE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
 {
     if (evo_vdec_native_hung() || !evo_vdec_native_probe())
@@ -1937,13 +2290,27 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
     const AVCodecParameters *par = (const AVCodecParameters *)p->avctx_params;
     int bit_depth = par->bits_per_raw_sample > 8 ? par->bits_per_raw_sample : 8;
     if (par->format == AV_PIX_FMT_YUV420P10LE || par->format == AV_PIX_FMT_YUV420P10BE ||
+        par->format == AV_PIX_FMT_P010LE || par->format == AV_PIX_FMT_P010BE ||
         par->profile == FF_PROFILE_HEVC_MAIN_10 || par->profile == FF_PROFILE_VP9_2)
         bit_depth = 10;
+    if (par->format == AV_PIX_FMT_YUV420P12LE || par->format == AV_PIX_FMT_YUV420P12BE ||
+        par->format == AV_PIX_FMT_YUV422P12LE || par->format == AV_PIX_FMT_YUV444P12LE)
+        bit_depth = 12;
 
     const nat_codec_desc *d = codec_desc_for(par->codec_id, par->profile, bit_depth);
     if (!d)
         return NULL;                     /* AV1 / anything with no sce route */
+    if (!pix_fmt_is_420_or_unknown(par->format)) {
+        note("EVO vdec native: %s non-4:2:0 fmt=%d -> FFmpeg", d->tag, (int)par->format);
+        return NULL;
+    }
+    if (par->codec_id == AV_CODEC_ID_H264 && par->level > 52) {
+        note("EVO vdec native: AVC level=%d > 52 -> FFmpeg", par->level);
+        return NULL;
+    }
     evo_vdec_tiled_declined = 0;
+    hevc_sps_info sps_info;
+    memset(&sps_info, 0, sizeof sps_info);
     if (par->codec_id == AV_CODEC_ID_HEVC) {
         unsigned cols = 0, rows = 0;
         tune_load();
@@ -1953,6 +2320,7 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
             evo_vdec_tiled_declined = 1;
             return NULL;
         }
+        sps_info = hevc_extradata_info(par->extradata, par->extradata_size);
     }
 
     int w = par->width  > 0 ? par->width  : p->width;
@@ -1996,7 +2364,7 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
      * memory and fails with 0x80020023). */
     int want_dpb = 0;
     if (d->codec_type == SCE_VIDEODEC2_CODEC_HEVC && g_tune.dpb <= 0) {
-        const int sps_dpb = hevc_extradata_max_dpb(par->extradata, par->extradata_size);
+        const int sps_dpb = sps_info.max_dpb;
         if (sps_dpb > 6 && sps_dpb <= 16)
             want_dpb = sps_dpb;
     }
@@ -2076,7 +2444,12 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
     n->frame_size = slot->frame_size;
     n->disp_w     = par->width  > 0 ? (uint32_t)par->width  : 0;
     n->disp_h     = par->height > 0 ? (uint32_t)par->height : 0;
-    n->color_trc  = (int)par->color_trc;
+    n->color_trc       = par->color_trc ? (int)par->color_trc : sps_info.color_trc;
+    n->color_primaries = par->color_primaries ? (int)par->color_primaries : sps_info.color_primaries;
+    n->colorspace      = par->color_space ? (int)par->color_space : sps_info.colorspace;
+    n->color_range     = par->color_range ? (int)par->color_range : sps_info.color_range;
+    n->last_out_slot[0] = -1;
+    n->last_out_slot[1] = -1;
     /* GL video path: emit NV12 straight from the decoder - the GLSL video
      * shader samples NV12 and does the YUV->RGB + scale on-GPU, so the CPU
      * never touches the pixels. Fixed for the stream's lifetime.
@@ -2149,8 +2522,10 @@ int evo_vdec_native_send(evo_vdec_native *v, const uint8_t *data, int size,
                 if (dr < 0) break;
             }
         }
-        drain_decoder(v);
+        v->eos_draining = 1;
+        v->drain_count = 0;
         v->flushing = 1;
+        drain_decoder(v);
         return 0;
     }
 
@@ -2188,6 +2563,9 @@ int evo_vdec_native_receive(evo_vdec_native *v, pp_frame *out)
     if (!v || !out || v->fatal)
         return -1;
 
+    if (v->eos_draining && v->ro_count < RO_SLOTS)
+        drain_decoder(v);
+
     int threshold = v->flushing ? 0 : EVO_VDEC_REORDER_DEPTH;
     if (v->ro_count <= threshold)
         return 0;
@@ -2218,8 +2596,14 @@ int evo_vdec_native_receive(evo_vdec_native *v, pp_frame *out)
     out->strides[0]   = (int)best->y_stride;
     out->strides[1]   = (int)best->c_stride;
     out->strides[2]   = (int)best->c_stride;
-    out->pts_us       = best->pts;
-    out->color_trc    = v->color_trc;
+    out->pts_us          = best->pts;
+    out->color_trc       = v->color_trc;
+    out->color_primaries = v->color_primaries;
+    out->colorspace      = v->colorspace;
+    out->color_range     = v->color_range;
+
+    v->last_out_slot[1] = v->last_out_slot[0];
+    v->last_out_slot[0] = best->borrowed ? best->pool_slot : -1;
 
     best->used = 0;
     v->ro_count--;
@@ -2236,8 +2620,9 @@ void evo_vdec_native_flush(evo_vdec_native *v)   /* seek */
     }
     ro_reset(v);
     v->pts_n          = 0;
-    v->au_ring        = 0;
     v->flushing       = 0;
+    v->eos_draining   = 0;
+    v->drain_count    = 0;
     v->fatal          = 0;
     v->first_err_logged = 0;
     v->first_pic_err_logged = 0;
@@ -2314,7 +2699,8 @@ void evo_vdec_native_close(evo_vdec_native *v)
     if (v->slot) {
         struct dec_slot *slot = v->slot;
         if (slot->boot_w > 0 && slot->boot_h > 0 &&
-            (slot->max_w > slot->boot_w || slot->max_h > slot->boot_h)) {
+            (slot->max_w > slot->boot_w || slot->max_h > slot->boot_h ||
+             slot->cfg.max_dpb_frames != slot->boot_dpb)) {
             size_t flex_before = 0, flex_after = 0;
             (void)sceKernelAvailableFlexibleMemorySize(&flex_before);
             note("EVO vdec native: restoring %s slot to boot size %ux%u (from %ux%u)  flex_before=%zuMB",

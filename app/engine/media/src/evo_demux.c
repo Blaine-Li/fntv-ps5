@@ -29,6 +29,7 @@
 #include "evo_audio_resample.h"
 #include "evo_subtitle.h"
 #ifdef NUVIO_APP
+#include "dv_rpu.h"
 #include "nuvio_subs.h"
 #endif
 #include "evo_vdec.h"
@@ -131,6 +132,22 @@ void evo_demux_reset_seek(void)
 }
 
 
+int64_t evo_demux_seek_target_us(double target_seconds)
+{
+    int64_t us = (int64_t)(target_seconds * 1000000.0);
+#ifdef NUVIO_APP
+    if (play_fmt && play_fmt->iformat && strcmp(play_fmt->iformat->name, "hls") == 0) {
+        const int s = video_stream_index >= 0 ? video_stream_index : audio_stream_index;
+        if (s >= 0 && s < (int)play_fmt->nb_streams) {
+            const AVStream *st = play_fmt->streams[s];
+            if (st->start_time != AV_NOPTS_VALUE && st->start_time > 0)
+                us += av_rescale_q(st->start_time, st->time_base, (AVRational){1, 1000000});
+        }
+    }
+#endif
+    return us;
+}
+
 int prospero_request_inplace_seek(
     double target_seconds,
     int restore_paused
@@ -223,7 +240,7 @@ static int prospero_process_seek_request(void) {
 
     pp_playback_notify_seek_begin(
         &g_pp_pb,
-        (int64_t)(target_seconds * 1000000.0)
+        evo_demux_seek_target_us(target_seconds)
     );
 
     /*
@@ -401,6 +418,9 @@ packet_queue_clear(
             avformat_flush(play_fmt);
 
         evo_vdec_flush(g_vdec);   /* video codec + scratch frame/packet (A6) */
+#ifdef NUVIO_APP
+        dv_session_reset_ring();  /* drop pre-seek Dolby Vision RPU params */
+#endif
         if (g_adec) {
             evo_adec_flush(g_adec);
         }

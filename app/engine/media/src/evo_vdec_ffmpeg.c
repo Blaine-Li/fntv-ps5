@@ -195,7 +195,31 @@ static int pp_map_avframe(const AVFrame *frame, pp_frame *out, int64_t pts_us)
     out->height = (uint32_t)frame->height;
     out->pts_us = pts_us;
     out->color_trc = (int)frame->color_trc;
-    if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+    out->color_primaries = (int)frame->color_primaries;
+    out->colorspace = (int)frame->colorspace;
+    out->color_range = (int)frame->color_range;
+
+    /* The precompiled YUV shaders assume limited-range (MPEG) input. Route
+     * full-range SDR 8-bit frames (including YUVJ420P) through swscale so
+     * black/white levels match. Leave DV5 (intentionally full-range IPT) and
+     * HDR transfers untouched. */
+    const int is_hdr_trc = (frame->color_trc == AVCOL_TRC_SMPTE2084 ||
+                            frame->color_trc == AVCOL_TRC_ARIB_STD_B67);
+#ifdef NUVIO_APP
+    const int keep_dv = dv_session_active();
+#else
+    const int keep_dv = 0;
+#endif
+    if (frame->format == AV_PIX_FMT_YUVJ420P) {
+        out->color_range = AVCOL_RANGE_JPEG;
+        return -2;
+    }
+    if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_NV12) {
+        if (frame->color_range == AVCOL_RANGE_JPEG && !is_hdr_trc && !keep_dv)
+            return -2;
+    }
+
+    if (frame->format == AV_PIX_FMT_YUV420P) {
         out->format = PP_FRAME_YUV420P;
         out->planes[0] = frame->data[0];
         out->planes[1] = frame->data[1];

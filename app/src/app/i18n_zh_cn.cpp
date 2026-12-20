@@ -546,6 +546,7 @@ const std::unordered_map<std::string, const char *> &chinese_simplified_table()
         {"Oppskalering gjør video med lavere oppløsning enn TV-en skarpere (ikke HDR). AI er laget for animasjon.", "超分辨率会让分辨率低于电视的视频更清晰（不含 HDR）。AI 专为动画设计。"},
         {"Skarp (FSR 1)", "锐利 (FSR 1)"},
         {"Av (HDR-video)", "关（HDR 视频）"},
+        {"Av (10-bit video)", "关（10-bit 视频）"},
         {"Av (videoen er like skarp som skjermen)", "关（视频与屏幕一样清晰）"},
         {"Av (ikke tilgjengelig)", "关（不可用）"},
         {"Oppskalering: bruker et mindre AI-nett, GPU-en rakk ikke mer", "超分辨率：GPU 跟不上，改用较小的 AI 网络"},

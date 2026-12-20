@@ -118,7 +118,6 @@ extern AVCodecContext *audio_ctx;
 extern evo_vdec *g_vdec;
 extern int g_vdec_force_ffmpeg;
 extern AVPacket *video_pending_pkt;
-extern struct SwsContext *play_sws;
 extern int screen;
 extern int player_paused;
 extern double media_duration_sec;
@@ -439,12 +438,6 @@ void PlaybackController::stopPlayback() {
     if (video_video_pending_pkt) {
         av_packet_free(&video_video_pending_pkt);
         video_video_pending_pkt = nullptr;
-    }
-
-    /* Scaler is sized to the closed file's geometry; the next file may differ. */
-    if (play_sws) {
-        sws_freeContext(play_sws);
-        play_sws = nullptr;
     }
 
     if (audio_handle >= 1) {
@@ -992,11 +985,16 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
                 evo_agc_runtime_pipeline_valid(EVO_AGC_PIPE_VIDEO_DV5))
                 dv_session_begin();
             /* Jelly5: a server's HLS remux (MPEG-TS) loses the configuration
-             * record but keeps the RPUs: an HEVC 10-bit stream without one is
-             * probed, and its first RPU decides (src/dv_rpu.c). */
+             * record but keeps the RPUs: an HEVC 10-bit or unprobed stream
+             * without one is probed, and its first RPU decides (src/dv_rpu.c). */
             else if (!dcfg && vp->codec_id == AV_CODEC_ID_HEVC &&
-                     (vp->profile == AV_PROFILE_HEVC_MAIN_10 || vp->bits_per_raw_sample == 10 ||
-                      vp->format == AV_PIX_FMT_YUV420P10LE) &&
+                     (vp->profile == AV_PROFILE_HEVC_MAIN_10 ||
+                      vp->bits_per_raw_sample == 10 ||
+                      vp->format == AV_PIX_FMT_YUV420P10LE ||
+                      vp->format == AV_PIX_FMT_YUV420P10BE ||
+                      vp->format == AV_PIX_FMT_P010LE ||
+                      vp->format == AV_PIX_FMT_P010BE ||
+                      (vp->profile == AV_PROFILE_UNKNOWN && vp->bits_per_raw_sample == 0)) &&
                      evo_agc_runtime_pipeline_valid(EVO_AGC_PIPE_VIDEO_DV5))
                 dv_session_begin_probe();
             else
@@ -1069,11 +1067,12 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
             vp.thread_count = 4;
         }
         evo_bt("PlaybackController: software decode threads=%d (cpus=%d)", vp.thread_count, av_cpu_count());
-        /* Frame threading for HEVC; slice threading for H.264 to prevent frame worker stack exhaustion */
-        vp.thread_type = (vStream->codecpar->codec_id == AV_CODEC_ID_HEVC)
+        /* Frame threading for HEVC/VP9; slice threading for H.264 to prevent frame worker stack exhaustion */
+        vp.thread_type = (vStream->codecpar->codec_id == AV_CODEC_ID_HEVC ||
+                          vStream->codecpar->codec_id == AV_CODEC_ID_VP9)
                             ? FF_THREAD_FRAME
                             : FF_THREAD_SLICE;
-        vp.flag2_fast = (vStream->codecpar->codec_id == AV_CODEC_ID_HEVC);
+        vp.flag2_fast = (vStream->codecpar->codec_id == AV_CODEC_ID_HEVC && above_1080p);
         vp.skip_loop_filter = EVO_VDEC_KEEP;
         vp.skip_frame = EVO_VDEC_KEEP;
         vp.skip_idct = EVO_VDEC_KEEP;
@@ -1352,9 +1351,18 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
 
         int64_t seekTs = static_cast<int64_t>(
             seekPos / av_q2d(play_fmt->streams[seekStream]->time_base));
+#ifdef NUVIO_APP
+        if (play_fmt->iformat && strcmp(play_fmt->iformat->name, "hls") == 0 &&
+            play_fmt->streams[seekStream]->start_time != AV_NOPTS_VALUE &&
+            play_fmt->streams[seekStream]->start_time > 0)
+            seekTs += play_fmt->streams[seekStream]->start_time;
+#endif
 
         if (av_seek_frame(play_fmt, seekStream, seekTs, AVSEEK_FLAG_BACKWARD) >= 0) {
             evo_vdec_flush(g_vdec);
+#ifdef NUVIO_APP
+            dv_session_reset_ring();
+#endif
             if (g_adec)
                 evo_adec_flush(g_adec);
             if (audio_ctx) {
@@ -1604,7 +1612,7 @@ void PlaybackController::seekTo(double targetSeconds) {
     m_resumeBaseOffset = targetSeconds;
     resume_base_offset_seconds = targetSeconds;
 
-    int64_t targetUs = static_cast<int64_t>(targetSeconds * 1000000.0);
+    int64_t targetUs = evo_demux_seek_target_us(targetSeconds);
 #ifdef NUVIO_APP
     /* A seek while paused stays paused (Nuvio's players behave so); and only
      * tell the presenter a seek is coming if the demuxer took it, or it waits

@@ -104,6 +104,8 @@ void dv_pack_gpu(const dv_params *dv, dv_gpu_params *out);
  * only while a profile 5 stream plays.
  */
 void dv_session_begin(void);           /* a profile 5 stream opened */
+/* Clear cached RPUs and parser state on seek so pre-seek scene params cannot leak. */
+void dv_session_reset_ring(void);
 /* Jelly5: an HEVC 10-bit stream without a configuration record opened (a
  * server's HLS remux drops it, the RPUs stay). Its first RPU decides: profile
  * 5 RPUs are used as above, any other ends the session, and so does a run of

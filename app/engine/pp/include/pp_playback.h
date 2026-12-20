@@ -80,6 +80,9 @@ typedef struct pp_playback {
     int      gl_ready;
     int      gl_ten_bit;        /* GL-5 (#81): planar source is 16-bit (yuv420p10le) */
     int      gl_color_trc;
+    int      gl_color_primaries;
+    int      gl_colorspace;
+    int      gl_color_range;
 
     /*
      * GL-4 Stage 2d: a seek's discard window is the one time the borrowed
@@ -97,6 +100,10 @@ typedef struct pp_playback {
     int      hold_planar;
     int      hold_ten_bit;
     int      hold_color_trc;
+    int      hold_color_primaries;
+    int      hold_colorspace;
+    int      hold_color_range;
+    int64_t  hold_pts_us;
     int      hold_ypitch, hold_uvpitch, hold_upitch, hold_vpitch;
     size_t   hold_uv_off, hold_u_off, hold_v_off;
     uint32_t hold_cw, hold_ch, hold_dw, hold_dh;
@@ -149,6 +156,10 @@ typedef struct pp_video_frame {
     int      held;               /* 1 = the frozen mid-seek snapshot    */
     int      ten_bit;            /* GL-5 (#81): planar 16-bit (yuv420p10le), sample as GL_R16 */
     int      color_trc;
+    int      color_primaries;
+    int      colorspace;
+    int      color_range;
+    int64_t  pts_us;             /* captured under display lock with the planes */
 } pp_video_frame;
 
 /**

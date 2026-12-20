@@ -54,10 +54,12 @@ typedef struct pp_frame {
     const uint8_t *planes[4];
     int strides[4];
     int64_t pts_us;
-    /* Raw AVColorTransferCharacteristic of the source (0 = unspecified). Carried
-     * for the HDR badge and #41's PQ/HLG tone-map tail; GL-5 does not act on it —
-     * 10-bit is presented as SDR-with-more-precision. */
+    /* Raw AVColorTransferCharacteristic of the source (0 = unspecified). */
     int color_trc;
+    /* Raw FFmpeg color metadata (0 / AVCOL_*_UNSPECIFIED when unknown). */
+    int color_primaries;
+    int colorspace;
+    int color_range;
 } pp_frame;
 
 #ifdef __cplusplus

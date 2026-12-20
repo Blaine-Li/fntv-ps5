@@ -20,6 +20,7 @@
 #include "app/i18n.h"
 #include "app/settings.h"
 #include "app/perf.h"
+#include "dv_rpu.h"
 #include "jelly5_bitstream.h"
 
 #include "nuvio_bridge.h"
@@ -506,11 +507,10 @@ struct Session {
     int scale_sel = -2;               /* the track the rate was last set for */
 };
 
-void update_hdr(bool playing)
+void update_hdr(bool playing, int trc)
 {
     static int s_want = 0;
     static bool s_refused = false;
-    const int trc = evo_agc_runtime_last_video_trc();
     const int want = (playing && !jelly5_vr_active() && (trc == 16 || trc == 18)) ? 1 : 0;   /* the headset is SDR */
     if (!playing)
         s_refused = false;
@@ -581,6 +581,8 @@ std::string upscale_name(const char *label)
         return std::string(T("AI (Anime4K)")) + (l == "AI (Large)" ? " L" : l == "AI (Maximum)" ? " UL" : "");
     if (l == "Off (HDR source)")
         return T("Av (HDR-video)");
+    if (l == "Off (10-bit source)")
+        return T("Av (10-bit video)");
     if (l == "Off (source >= output)")
         return T("Av (videoen er like skarp som skjermen)");
     if (l == "Off (unavailable)")
@@ -1218,7 +1220,7 @@ extern "C" void nuvio_player_leave(void)
     if (!s_left_in_player)
         return;
     s_left_in_player = false;
-    update_hdr(false);
+    update_hdr(false, 0);
     evo_agc_runtime_set_player_mode(0);
 }
 
@@ -1679,15 +1681,14 @@ extern "C" void nuvio_player_run(const char *json)
         }
 
         /* ---- draw ---- */
-        if (!headless)
-            update_hdr(s.started && engine_ready && !s.failed);
         pp_video_frame f;
         std::memset(&f, 0, sizeof f);
         bool have = false, new_frame = false;
         int64_t pts = s.last_pts;
         if (engine_ready && !s.failed) {
             have = !headless && pp_playback_get_video_frame(&g_pp_pb, &f) && f.ready;
-            pts = g_pp_pb.display_pts_us;
+            if (have)
+                pts = f.pts_us;
             new_frame = have && (pts != s.last_pts || g_pp_pb.seek_discarding);
             if (have && !s.started) {
                 s.started = true;
@@ -1709,6 +1710,17 @@ extern "C" void nuvio_player_run(const char *json)
                 if (s.started && now - s.last_pos_change < 0.3)
                     s.last_frame_at = now;
             }
+        }
+        if (!headless) {
+            int hdr_trc = evo_agc_runtime_last_video_trc();
+            if (have) {
+                dv_params dv_tmp;
+                const bool dv5_ready = f.ten_bit && dv_session_active() &&
+                                       evo_agc_runtime_pipeline_valid(EVO_AGC_PIPE_VIDEO_DV5) &&
+                                       dv_lookup(pts, &dv_tmp);
+                hdr_trc = dv5_ready ? 16 : f.color_trc;
+            }
+            update_hdr(s.started && engine_ready && !s.failed, hdr_trc);
         }
 
         if (headless) {   /* the app draws: publish, then pace the loop */
@@ -1855,7 +1867,7 @@ extern "C" void nuvio_player_run(const char *json)
          * nuvio_player_leave when the queue is done. */
         s_left_in_player = true;
     } else {
-        update_hdr(false);
+        update_hdr(false, 0);
         /* Jelly5: no black frame on the way out - the last picture stays up until
          * the app draws its own first frame, which follows at once. */
         evo_agc_runtime_set_player_mode(0);

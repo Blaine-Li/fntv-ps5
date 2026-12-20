@@ -43,6 +43,10 @@ void *demux_thread_func(void *arg);
  * Returns 0 when no file is open. */
 int prospero_request_inplace_seek(double target_seconds, int restore_paused);
 
+/* Convert a relative seek target (seconds) into the stream's PTS-space
+ * microseconds (adds start_time for HLS transcodes). */
+int64_t evo_demux_seek_target_us(double target_seconds);
+
 /* A seek is queued, running, or only just finished. */
 int evo_demux_seek_busy(void);
 
