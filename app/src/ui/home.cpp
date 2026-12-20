@@ -194,7 +194,7 @@ void Home::activate()
     if (!m_model.hero.empty()) {
         m_row = -1;
         m_focus_changed = m_now;
-        m_hero_since = m_now;
+        m_hero_restart = true;
     }
 }
 

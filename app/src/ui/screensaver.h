@@ -12,8 +12,11 @@
 
 #include "jf/jf_client.h"
 
+#include <set>
 #include <string>
 #include <vector>
+
+namespace gfx { struct Texture; }
 
 namespace ui {
 
@@ -25,12 +28,17 @@ public:
     /* slides: what to show (shuffled here). */
     void start(std::vector<Slide> slides, double now);
     void start_dark_mode();
-    void stop() { m_on = false; }
+    void stop();
     bool on() const { return m_on; }
     bool draw(double now);
 
 private:
+    const gfx::Texture *load_slide(const std::string &url);
+    void drop_owned(const std::string &url);
+    void release_owned();
+
     std::vector<Slide> m_slides;
+    std::set<std::string> m_owned;   /* backdrops loaded solely by the screensaver */
     size_t m_index = 0;
     double m_shown = 0, m_started = 0;
     bool m_on = false;

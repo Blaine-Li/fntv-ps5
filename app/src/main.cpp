@@ -1425,6 +1425,7 @@ struct Origin {
 };
 Origin s_origin;
 ui::Screensaver s_saver;
+double s_last_input = 0.0;
 constexpr double kSaverAfter = 300.0;   /* 5 minutes without a button */
 
 /* The screensaver's slides: every backdrop on the home screen, once. */
@@ -2649,6 +2650,13 @@ bool start_film()
     if (!ok)
         notify((T("Jelly5: kunne ikke spille av\n") + error).c_str());
     nuvio_input_open(s_user);
+    /* Playback blocks the UI loop: reset idle/hero timers on return so a long
+     * watch does not jump straight into the screensaver or rotate the hero. */
+    if (s_saver.on())
+        s_saver.stop();
+    s_last_input = now_s();
+    if (s_home)
+        s_home->restart_hero();
     /* Back at once; positions and "next up" refresh behind the screen. */
     for_each_library([](ui::Library *lib) { lib->mark_stale(); });   /* played marks: when next shown */
     if (!s_stack.empty())
@@ -2799,6 +2807,7 @@ int main()
     /* No self-exit: exit() teardown faults in an app process (SIGSYS, seen on
      * hardware and in EVO). The app is closed with the PS button. */
     const double t0 = now_s();
+    s_last_input = t0;
     double last = t0;
     bool animating = true;
     Phase last_phase = Phase::Connecting;
@@ -2818,8 +2827,10 @@ int main()
         nuvio_input_state in;
         nuvio_input_poll(&in);
         ime::poll();
-        if (ime::active())
+        if (ime::active()) {
             in.pressed = 0;   /* the system keyboard has the controller */
+            s_last_input = now_s();
+        }
         if (s_film) {   /* a film waits, its loading frame up, for the player to be free */
             options_library = nullptr;
             if (in.pressed & NUVIO_BTN_CIRCLE) {
@@ -2862,15 +2873,14 @@ int main()
 
         /* The screensaver: on after a while without a button; any button wakes the
          * app and is only that. */
-        static double last_input = now_s();
         if (in.pressed) {
-            last_input = now_s();
+            s_last_input = now_s();
             if (s_saver.on()) {
                 s_saver.stop();
                 in.pressed = 0;
                 animating = true;
             }
-        } else if (!s_saver.on() && phase == Phase::Home && !ime::active() && now_s() - last_input > kSaverAfter) {
+        } else if (!s_saver.on() && phase == Phase::Home && !ime::active() && now_s() - s_last_input > kSaverAfter) {
             if (settings::dark_mode())
                 s_saver.start_dark_mode();
             else

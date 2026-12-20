@@ -148,6 +148,23 @@ bool failed(const std::string &url)
     return it != s_art.end() && it->second.failed;
 }
 
+bool has(const std::string &url)
+{
+    auto it = s_art.find(url);
+    return it != s_art.end() && it->second.tex != nullptr;
+}
+
+void drop(const std::string &url)
+{
+    auto it = s_art.find(url);
+    if (it == s_art.end())
+        return;
+    if (it->second.handle >= 0)
+        ui_image_release(it->second.handle);
+    evict(it->second);
+    s_art.erase(it);
+}
+
 void prefetch(const std::string &url, int max_w, int max_h)
 {
     if (url.empty())

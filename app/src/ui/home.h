@@ -72,6 +72,8 @@ public:
     bool empty() const { return m_model.hero.empty() && m_model.rows.empty(); }
     /* A change made here or on another screen, shown at once. */
     void apply(const UserDataChange &c);
+    /* Reset the hero rotation countdown on the next frame (e.g. after playback). */
+    void restart_hero() { m_hero_restart = true; }
 
     void activate() override;
     Action input(uint32_t pressed) override;
