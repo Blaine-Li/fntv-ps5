@@ -82,8 +82,8 @@ static int s_loader_busy;     /* the loader is parsing a track outside the lock 
 static int s_last_hint = -1;
 static ui_image s_scratch[2];
 static size_t s_scratch_cap[2];
-static uint32_t *s_pgs_tmp, *s_pgs_mid;
-static size_t s_pgs_tmp_cap, s_pgs_mid_cap;
+static uint32_t *s_pgs_mid;
+static size_t s_pgs_mid_cap;
 
 /* What was last drawn, to tell when a redraw is needed. */
 static struct {
@@ -833,9 +833,6 @@ void nuvio_subs_close(void)
         ui_image_free(&s_scratch[i]);
         s_scratch_cap[i] = 0;
     }
-    free(s_pgs_tmp);
-    s_pgs_tmp = NULL;
-    s_pgs_tmp_cap = 0;
     free(s_pgs_mid);
     s_pgs_mid = NULL;
     s_pgs_mid_cap = 0;
@@ -1456,43 +1453,15 @@ int nuvio_subs_add_external(const char *url, const char *lang, const char *label
 
 /* ---- rendering ------------------------------------------------------------ */
 
-typedef struct pgs_tap {
-    int i[4];
-    int c0, c1;
-    float w[4];
-} pgs_tap;
-
-static float pgs_catmull_rom(float x)
+static float pgs_bicubic(float x)
 {
+    static const float a = -0.75f;
     x = fabsf(x);
     if (x < 1.0f)
-        return 1.5f * x * x * x - 2.5f * x * x + 1.0f;
+        return (a + 2.0f) * x * x * x - (a + 3.0f) * x * x + 1.0f;
     if (x < 2.0f)
-        return -0.5f * x * x * x + 2.5f * x * x - 4.0f * x + 2.0f;
+        return a * x * x * x - 5.0f * a * x * x + 8.0f * a * x - 4.0f * a;
     return 0.0f;
-}
-
-static void pgs_build_taps(pgs_tap *taps, int src_n, int dst_n)
-{
-    const float inv = (float)src_n / (float)dst_n;
-    for (int i = 0; i < dst_n; i++) {
-        const float u = ((float)i + 0.5f) * inv - 0.5f;
-        const int base = (int)floorf(u);
-        float sum = 0.0f;
-        for (int k = 0; k < 4; k++) {
-            const int raw = base - 1 + k;
-            int idx = raw < 0 ? 0 : (raw >= src_n ? src_n - 1 : raw);
-            const float wt = pgs_catmull_rom(u - (float)raw);
-            taps[i].i[k] = idx;
-            taps[i].w[k] = wt;
-            sum += wt;
-        }
-        const float norm = sum != 0.0f ? 1.0f / sum : 1.0f;
-        for (int k = 0; k < 4; k++)
-            taps[i].w[k] *= norm;
-        taps[i].c0 = base < 0 ? 0 : (base >= src_n ? src_n - 1 : base);
-        taps[i].c1 = base + 1 < 0 ? 0 : (base + 1 >= src_n ? src_n - 1 : base + 1);
-    }
 }
 
 static int pgs_reserve(uint32_t **buf, size_t *cap, size_t bytes)
@@ -1521,128 +1490,214 @@ static inline uint32_t pgs_pack_clamped(float v[4])
     return (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
 }
 
-/* One-time 2x (or general upscale) filter for 1080p Blu-ray PGS bitmaps on 4K
- * panels: separable Catmull-Rom with local anti-ringing clamp followed by a
- * clamped 3x3 tent unsharp pass (zero overshoot halos, smooth soft shadows,
- * noticeably crisper glyph edges than GPU bilinear). Caller frees `out`. */
+static inline float pgs_edge_key(uint32_t p)
+{
+    const float r = (float)(p & 0xffu);
+    const float g = (float)((p >> 8) & 0xffu);
+    const float b = (float)((p >> 16) & 0xffu);
+    const float a = (float)(p >> 24);
+    return 0.5f * (0.299f * r + 0.587f * g + 0.114f * b + a);
+}
+
+static inline void pgs_bilerp(const uint32_t *img, int w, int h, float x, float y, float out[4])
+{
+    if (x < 0.0f) x = 0.0f;
+    else if (x > (float)(w - 1)) x = (float)(w - 1);
+    if (y < 0.0f) y = 0.0f;
+    else if (y > (float)(h - 1)) y = (float)(h - 1);
+    const int x0 = (int)x, y0 = (int)y;
+    const int x1 = x0 + 1 < w ? x0 + 1 : x0;
+    const int y1 = y0 + 1 < h ? y0 + 1 : y0;
+    const float fx = x - (float)x0, fy = y - (float)y0;
+    const float w00 = (1.0f - fx) * (1.0f - fy);
+    const float w10 = fx * (1.0f - fy);
+    const float w01 = (1.0f - fx) * fy;
+    const float w11 = fx * fy;
+    const uint32_t p00 = img[(size_t)y0 * (size_t)w + (size_t)x0];
+    const uint32_t p10 = img[(size_t)y0 * (size_t)w + (size_t)x1];
+    const uint32_t p01 = img[(size_t)y1 * (size_t)w + (size_t)x0];
+    const uint32_t p11 = img[(size_t)y1 * (size_t)w + (size_t)x1];
+    for (int ch = 0; ch < 4; ch++) {
+        const int sh = ch * 8;
+        out[ch] = (float)((p00 >> sh) & 0xffu) * w00 +
+                  (float)((p10 >> sh) & 0xffu) * w10 +
+                  (float)((p01 >> sh) & 0xffu) * w01 +
+                  (float)((p11 >> sh) & 0xffu) * w11;
+    }
+}
+
+/* One-time upscale for 1080p Blu-ray PGS bitmaps on 4K panels:
+ *   1. Radial 2D (EWA) bicubic (a = -0.75) with local 2x2 anti-ringing clamp,
+ *      avoiding the diagonal staircase bias of separable 1D filtering.
+ *   2. Directional contour pass using a single shared luma+alpha Sobel edge
+ *      frame: smooths along the tangent (-ny, nx) to erase curve/diagonal
+ *      jaggies (guarded at corners so sharp glyph tips stay crisp) while
+ *      sharpening across the normal (nx, ny), clamped to 3x3 [min, max].
+ * Caller frees `out`. */
 static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image *out)
 {
     memset(out, 0, sizeof *out);
     if (!src || !src->px || src->w < 2 || src->h < 2 || out_w <= 0 || out_h <= 0)
         return -1;
-    const size_t tmp_bytes = (size_t)out_w * (size_t)src->h * 4u;
     const size_t out_bytes = (size_t)out_w * (size_t)out_h * 4u;
-    if (pgs_reserve(&s_pgs_tmp, &s_pgs_tmp_cap, tmp_bytes) != 0 ||
-        pgs_reserve(&s_pgs_mid, &s_pgs_mid_cap, out_bytes) != 0 ||
+    if (pgs_reserve(&s_pgs_mid, &s_pgs_mid_cap, out_bytes) != 0 ||
         ui_image_alloc(out, out_w, out_h) != 0)
         return -1;
-    pgs_tap *tx = (pgs_tap *)malloc((size_t)out_w * sizeof *tx);
-    pgs_tap *ty = (pgs_tap *)malloc((size_t)out_h * sizeof *ty);
-    if (!tx || !ty) {
-        free(tx);
-        free(ty);
-        ui_image_free(out);
-        return -1;
-    }
-    pgs_build_taps(tx, src->w, out_w);
-    pgs_build_taps(ty, src->h, out_h);
 
-    /* Horizontal Catmull-Rom + anti-ringing. */
-    for (int y = 0; y < src->h; y++) {
-        const uint32_t *sr = src->px + (size_t)y * (size_t)src->w;
-        uint32_t *dr = s_pgs_tmp + (size_t)y * (size_t)out_w;
-        for (int x = 0; x < out_w; x++) {
-            const pgs_tap *t = &tx[x];
-            const uint32_t p0 = sr[t->c0], p1 = sr[t->c1];
-            float v[4] = {0, 0, 0, 0};
-            for (int k = 0; k < 4; k++) {
-                const uint32_t p = sr[t->i[k]];
-                const float w = t->w[k];
-                v[0] += (float)(p & 0xffu) * w;
-                v[1] += (float)((p >> 8) & 0xffu) * w;
-                v[2] += (float)((p >> 16) & 0xffu) * w;
-                v[3] += (float)(p >> 24) * w;
+    static int s_ewa2x_ready = 0;
+    static float s_ewa2x[2][2][16];
+    if (!s_ewa2x_ready) {
+        for (int py = 0; py < 2; py++) {
+            const float fy = py ? 0.75f : 0.25f;
+            for (int px = 0; px < 2; px++) {
+                const float fx = px ? 0.75f : 0.25f;
+                float sum = 0.0f;
+                for (int ky = -1; ky <= 2; ky++)
+                    for (int kx = -1; kx <= 2; kx++) {
+                        const float wt = pgs_bicubic(hypotf(fx - (float)kx, fy - (float)ky));
+                        s_ewa2x[py][px][(ky + 1) * 4 + (kx + 1)] = wt;
+                        sum += wt;
+                    }
+                const float norm = sum != 0.0f ? 1.0f / sum : 1.0f;
+                for (int i = 0; i < 16; i++)
+                    s_ewa2x[py][px][i] *= norm;
             }
-            for (int ch = 0; ch < 4; ch++) {
-                const float a = (float)((p0 >> (ch * 8)) & 0xffu);
-                const float b = (float)((p1 >> (ch * 8)) & 0xffu);
-                const float lo = a < b ? a : b, hi = a > b ? a : b;
-                if (v[ch] < lo) v[ch] = lo;
-                else if (v[ch] > hi) v[ch] = hi;
-            }
-            dr[x] = pgs_pack_clamped(v);
         }
+        s_ewa2x_ready = 1;
     }
 
-    /* Vertical Catmull-Rom + anti-ringing. */
+    const int is_2x = out_w == src->w * 2 && out_h == src->h * 2;
+    const float inv_x = (float)src->w / (float)out_w;
+    const float inv_y = (float)src->h / (float)out_h;
+    const int sw = src->w, sh = src->h;
     for (int y = 0; y < out_h; y++) {
-        const pgs_tap *t = &ty[y];
-        const uint32_t *r0 = s_pgs_tmp + (size_t)t->i[0] * (size_t)out_w;
-        const uint32_t *r1 = s_pgs_tmp + (size_t)t->i[1] * (size_t)out_w;
-        const uint32_t *r2 = s_pgs_tmp + (size_t)t->i[2] * (size_t)out_w;
-        const uint32_t *r3 = s_pgs_tmp + (size_t)t->i[3] * (size_t)out_w;
-        const uint32_t *c0 = s_pgs_tmp + (size_t)t->c0 * (size_t)out_w;
-        const uint32_t *c1 = s_pgs_tmp + (size_t)t->c1 * (size_t)out_w;
+        const float uy = ((float)y + 0.5f) * inv_y - 0.5f;
+        const int by = (int)floorf(uy);
+        const float fy = uy - (float)by;
+        const int y_phase = y & 1 ? 0 : 1;
         uint32_t *dr = s_pgs_mid + (size_t)y * (size_t)out_w;
+        int ys[4];
+        for (int ky = 0; ky < 4; ky++) {
+            int yy = by - 1 + ky;
+            ys[ky] = yy < 0 ? 0 : (yy >= sh ? sh - 1 : yy);
+        }
         for (int x = 0; x < out_w; x++) {
-            const uint32_t q0 = r0[x], q1 = r1[x], q2 = r2[x], q3 = r3[x];
-            const uint32_t p0 = c0[x], p1 = c1[x];
-            float v[4];
+            const float ux = ((float)x + 0.5f) * inv_x - 0.5f;
+            const int bx = (int)floorf(ux);
+            const float fx = ux - (float)bx;
+            int xs[4];
+            for (int kx = 0; kx < 4; kx++) {
+                int xx = bx - 1 + kx;
+                xs[kx] = xx < 0 ? 0 : (xx >= sw ? sw - 1 : xx);
+            }
+            const float *tab = NULL;
+            float local_w[16];
+            if (is_2x) {
+                tab = s_ewa2x[y_phase][x & 1 ? 0 : 1];
+            } else {
+                float sum = 0.0f;
+                for (int ky = -1; ky <= 2; ky++)
+                    for (int kx = -1; kx <= 2; kx++) {
+                        const float wt = pgs_bicubic(hypotf(fx - (float)kx, fy - (float)ky));
+                        local_w[(ky + 1) * 4 + (kx + 1)] = wt;
+                        sum += wt;
+                    }
+                const float norm = sum != 0.0f ? 1.0f / sum : 1.0f;
+                for (int i = 0; i < 16; i++)
+                    local_w[i] *= norm;
+                tab = local_w;
+            }
+            float v[4] = {0, 0, 0, 0};
+            uint32_t lo[4] = {255, 255, 255, 255};
+            uint32_t hi[4] = {0, 0, 0, 0};
+            for (int ky = 0; ky < 4; ky++) {
+                const uint32_t *sr = src->px + (size_t)ys[ky] * (size_t)sw;
+                const int inner_y = (ky == 1 || ky == 2);
+                for (int kx = 0; kx < 4; kx++) {
+                    const float wt = tab[ky * 4 + kx];
+                    const uint32_t p = sr[xs[kx]];
+                    if (wt != 0.0f) {
+                        v[0] += (float)(p & 0xffu) * wt;
+                        v[1] += (float)((p >> 8) & 0xffu) * wt;
+                        v[2] += (float)((p >> 16) & 0xffu) * wt;
+                        v[3] += (float)(p >> 24) * wt;
+                    }
+                    if (inner_y && (kx == 1 || kx == 2)) {
+                        for (int ch = 0; ch < 4; ch++) {
+                            const uint32_t c = (p >> (ch * 8)) & 0xffu;
+                            if (c < lo[ch]) lo[ch] = c;
+                            if (c > hi[ch]) hi[ch] = c;
+                        }
+                    }
+                }
+            }
             for (int ch = 0; ch < 4; ch++) {
-                const int sh = ch * 8;
-                float val = (float)((q0 >> sh) & 0xffu) * t->w[0] +
-                            (float)((q1 >> sh) & 0xffu) * t->w[1] +
-                            (float)((q2 >> sh) & 0xffu) * t->w[2] +
-                            (float)((q3 >> sh) & 0xffu) * t->w[3];
-                const float a = (float)((p0 >> sh) & 0xffu);
-                const float b = (float)((p1 >> sh) & 0xffu);
-                const float lo = a < b ? a : b, hi = a > b ? a : b;
-                if (val < lo) val = lo;
-                else if (val > hi) val = hi;
-                v[ch] = val;
+                if (v[ch] < (float)lo[ch]) v[ch] = (float)lo[ch];
+                else if (v[ch] > (float)hi[ch]) v[ch] = (float)hi[ch];
             }
             dr[x] = pgs_pack_clamped(v);
         }
     }
 
-    free(tx);
-    free(ty);
-
-    /* Clamped 3x3 tent unsharp pass (k = 0.85): tightens 1080p->4K ramps with
-     * zero ringing halos because output is bounded by the local 3x3 [min, max]. */
-    static const float kSharp = 0.85f;
+    /* Directional tangent-smoothing + normal-sharpening pass (zero halos). */
+    static const float kTan = 0.55f;
+    static const float kNorm = 0.50f;
     for (int y = 0; y < out_h; y++) {
-        const uint32_t *ra = s_pgs_mid + (size_t)(y > 0 ? y - 1 : 0) * (size_t)out_w;
+        const int ym = y > 0 ? y - 1 : 0;
+        const int yp = y + 1 < out_h ? y + 1 : out_h - 1;
+        const uint32_t *ra = s_pgs_mid + (size_t)ym * (size_t)out_w;
         const uint32_t *rb = s_pgs_mid + (size_t)y * (size_t)out_w;
-        const uint32_t *rc = s_pgs_mid + (size_t)(y + 1 < out_h ? y + 1 : out_h - 1) * (size_t)out_w;
+        const uint32_t *rc = s_pgs_mid + (size_t)yp * (size_t)out_w;
         uint32_t *dr = out->px + (size_t)y * (size_t)out_w;
         for (int x = 0; x < out_w; x++) {
             const int xl = x > 0 ? x - 1 : 0;
             const int xr = x + 1 < out_w ? x + 1 : out_w - 1;
-            const uint32_t s[9] = {ra[xl], ra[x], ra[xr], rb[xl], rb[x], rb[xr], rc[xl], rc[x], rc[xr]};
-            const uint32_t center = s[4];
+            const uint32_t nb[9] = {ra[xl], ra[x], ra[xr], rb[xl], rb[x], rb[xr], rc[xl], rc[x], rc[xr]};
+            const uint32_t center = nb[4];
+            int flat = 1;
+            for (int i = 0; i < 9; i++)
+                if (nb[i] != center) { flat = 0; break; }
+            if (flat) {
+                dr[x] = center;
+                continue;
+            }
+            const float k0 = pgs_edge_key(nb[0]), k1 = pgs_edge_key(nb[1]), k2 = pgs_edge_key(nb[2]);
+            const float k3 = pgs_edge_key(nb[3]), k4 = pgs_edge_key(nb[4]), k5 = pgs_edge_key(nb[5]);
+            const float k6 = pgs_edge_key(nb[6]), k7 = pgs_edge_key(nb[7]), k8 = pgs_edge_key(nb[8]);
+            const float gx = (k2 + 2.0f * k5 + k8) - (k0 + 2.0f * k3 + k6);
+            const float gy = (k6 + 2.0f * k7 + k8) - (k0 + 2.0f * k1 + k2);
+            const float mag = hypotf(gx, gy);
+            if (mag < 16.0f) {
+                dr[x] = center;
+                continue;
+            }
+            const float nx = gx / mag, ny = gy / mag;
+            const float tx = -ny, ty = nx;
+            float tm[4], tp[4], nm[4], np[4];
+            pgs_bilerp(s_pgs_mid, out_w, out_h, (float)x - tx, (float)y - ty, tm);
+            pgs_bilerp(s_pgs_mid, out_w, out_h, (float)x + tx, (float)y + ty, tp);
+            pgs_bilerp(s_pgs_mid, out_w, out_h, (float)x - nx, (float)y - ny, nm);
+            pgs_bilerp(s_pgs_mid, out_w, out_h, (float)x + nx, (float)y + ny, np);
+            const float tm_k = 0.5f * (0.299f * tm[0] + 0.587f * tm[1] + 0.114f * tm[2] + tm[3]);
+            const float tp_k = 0.5f * (0.299f * tp[0] + 0.587f * tp[1] + 0.114f * tp[2] + tp[3]);
+            float guard = 1.0f - fabsf(tm_k + tp_k - 2.0f * k4) * (1.0f / 200.0f);
+            if (guard < 0.0f) guard = 0.0f;
+            const float kt = kTan * guard;
             float v[4];
             for (int ch = 0; ch < 4; ch++) {
                 const int sh = ch * 8;
-                const uint32_t cval = (center >> sh) & 0xffu;
-                uint32_t mn = cval, mx = cval;
-                uint32_t acc = 0;
-                static const uint32_t wt[9] = {1, 2, 1, 2, 4, 2, 1, 2, 1};
-                for (int n = 0; n < 9; n++) {
-                    const uint32_t p = (s[n] >> sh) & 0xffu;
-                    acc += wt[n] * p;
+                const float cval = (float)((center >> sh) & 0xffu);
+                uint32_t mn = (center >> sh) & 0xffu, mx = mn;
+                for (int i = 0; i < 9; i++) {
+                    const uint32_t p = (nb[i] >> sh) & 0xffu;
                     if (p < mn) mn = p;
                     if (p > mx) mx = p;
                 }
-                if (mn == mx) {
-                    v[ch] = (float)cval;
-                } else {
-                    const float blur = (float)acc * (1.0f / 16.0f);
-                    float val = (float)cval + kSharp * ((float)cval - blur);
-                    if (val < (float)mn) val = (float)mn;
-                    else if (val > (float)mx) val = (float)mx;
-                    v[ch] = val;
-                }
+                float val = cval + kt * (0.5f * (tm[ch] + tp[ch]) - cval) +
+                            kNorm * (cval - 0.5f * (nm[ch] + np[ch]));
+                if (val < (float)mn) val = (float)mn;
+                else if (val > (float)mx) val = (float)mx;
+                v[ch] = val;
             }
             dr[x] = pgs_pack_clamped(v);
         }
