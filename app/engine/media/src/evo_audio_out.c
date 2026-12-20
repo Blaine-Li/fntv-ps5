@@ -92,6 +92,7 @@ static evo_pcm_t audio_queue[AUDIO_QUEUE_BLOCKS][AUDIO_BLOCK_SAMPLES * EVO_AUDIO
  * that is playing (evo_audio_play_speed). */
 static volatile float s_speed = 1.0f;
 static volatile float s_play_speed = 1.0f;
+static volatile int s_bs_align_pending = 0;
 static volatile int s_tempo_flush;
 void evo_audio_set_speed(float speed)
 {
@@ -367,8 +368,29 @@ void *audio_output_thread(void *arg) {
                 /* Jelly5: HDMI bitstream. One port grain of IEC 61937 bursts at a
                  * time, untouched (no gain, speed or night mode can apply). The
                  * clock moves on by the 48 kHz media samples a grain carries;
-                 * an empty buffer plays silence and leaves the clock alone. */
+                 * an empty buffer sends IEC 61937 null bursts and leaves the clock alone. */
                 s_play_speed = 1.0f;
+                const int64_t bs_first_us = jelly5_bs_first_pts_us();
+                if (s_bs_align_pending && first_video_pts_seconds >= 0.0 &&
+                    (bs_first_us >= 0 || first_audio_pts_seconds >= 0.0)) {
+                    const double a0 = bs_first_us >= 0 ? (double)bs_first_us / 1000000.0
+                                                       : first_audio_pts_seconds;
+                    const double skew = a0 - first_video_pts_seconds;
+                    if (skew > 0.015 && skew < 5.0 && video_rel < skew && video_stuck_iters < 125) {
+                        /* Audio starts after the first shown frame: keep the receiver locked
+                         * on null bursts until video reaches the first audio burst. */
+                        video_stuck_iters += 2;
+                        sceAudioOutOutput(audio_handle, jelly5_bs_silence());
+                        continue;
+                    }
+                    if (skew > 0.015 && skew < 5.0)
+                        audio_clock_shift = (long long)((video_rel < skew ? video_rel : skew) * 48000.0);
+                    else if (skew < -0.015 && skew > -5.0)
+                        audio_clock_shift = (long long)(skew * 48000.0);
+                    s_bs_align_pending = 0;
+                    evo_bt("bitstream: sync a=%.3f v=%.3f skew=%+.3f s vrel=%.3f (%s)",
+                           a0, first_video_pts_seconds, skew, video_rel, jelly5_bs_name());
+                }
                 const int16_t *grain = pb_prebuffer_hold ? NULL : jelly5_bs_pop();   /* rebuffering: hold */
                 if (grain) {
                     sceAudioOutOutput(audio_handle, grain);
@@ -792,14 +814,18 @@ void *audio_decode_thread_func(void *arg) {
 
         if (jelly5_bs_active()) {
             /* Jelly5: HDMI bitstream - the packet goes to the receiver as it is. A gap
-             * in the packets' timestamps is played as silence, so the clock (which
+             * in the packets' timestamps is played as null bursts, so the clock (which
              * counts what is played) stays on the media's timeline. */
             static double s_next = -1.0;
+            int64_t pkt_pts_us = -1;
             if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
                 const AVRational tb = play_fmt->streams[audio_stream_index]->time_base;
                 audio_pts_seconds = pkt->pts * av_q2d(tb);
+                pkt_pts_us = (int64_t)(audio_pts_seconds * 1000000.0);
                 if (first_audio_pts_seconds < 0.0) {
                     first_audio_pts_seconds = audio_pts_seconds;
+                    audio_clock_shift = 0;
+                    s_bs_align_pending = 1;
                     anchor_resume_base();
                     s_next = -1.0;   /* a new start (open, seek) */
                 }
@@ -808,7 +834,7 @@ void *audio_decode_thread_func(void *arg) {
                     jelly5_bs_gap(gap, &audio_decode_thread_running);
                 s_next = pkt->duration > 0 ? audio_pts_seconds + pkt->duration * av_q2d(tb) : -1.0;
             }
-            jelly5_bs_feed(pkt->data, pkt->size, &audio_decode_thread_running);
+            jelly5_bs_feed(pkt->data, pkt->size, pkt_pts_us, &audio_decode_thread_running);
             av_packet_free(&pkt);
             continue;
         }

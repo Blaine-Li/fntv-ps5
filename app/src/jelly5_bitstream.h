@@ -45,9 +45,11 @@ void jelly5_bs_close(int handle);
 int jelly5_bs_active(void);
 const char *jelly5_bs_name(void);
 
-/* Decode thread: a demuxed packet. Waits while the buffer is full (as long as
- * *running holds and no reset comes). */
-void jelly5_bs_feed(const uint8_t *data, int size, volatile int *running);
+/* Decode thread: a demuxed packet (pts_us = packet PTS in microseconds, or -1).
+ * Waits while the buffer is full (as long as *running holds and no reset comes). */
+void jelly5_bs_feed(const uint8_t *data, int size, int64_t pts_us, volatile int *running);
+/* PTS (microseconds) of the first valid burst pushed since open/reset, or -1. */
+int64_t jelly5_bs_first_pts_us(void);
 /* Decode thread: a gap in the stream's timestamps, played as that much silence. */
 void jelly5_bs_gap(double seconds, volatile int *running);
 /* How much is buffered, in milliseconds of media. */

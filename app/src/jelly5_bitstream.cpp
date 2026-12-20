@@ -48,6 +48,7 @@ jelly5::iec61937::Packer s_packer;
 std::atomic<unsigned> s_gen{0};   /* bumped by a reset: the packer and a waiting feed start over */
 unsigned s_packer_gen = 0;
 uint64_t s_dropped_at_open = 0;
+std::atomic<int64_t> s_first_pts_us{-1};
 
 /* The bursts, as 16-bit words: one writer (decode), one reader (output). 1 M words
  * is 2.7 s of E-AC-3's 192 kHz carrier, 10.9 s of AC-3's or DTS's 48 kHz. */
@@ -56,7 +57,15 @@ int16_t s_ring[kRing];
 size_t s_read = 0, s_write = 0, s_count = 0;
 std::mutex s_lock;
 int16_t s_out[1024 * 2];
-const int16_t s_zero[1024 * 2] = {};
+/* IEC 61937 null burst (data type 0, length 0): keeps the TV/receiver locked
+ * across seeks, pauses, gaps and underruns (raw zeros can drop bitstream lock). */
+int16_t s_null[1024 * 2] = {};
+
+void ensure_null_burst()
+{
+    s_null[0] = (int16_t)jelly5::iec61937::kSync1;
+    s_null[1] = (int16_t)jelly5::iec61937::kSync2;
+}
 
 /* A receiver follows a format change slowly: switched back to back (another
  * audio track, the next episode, bitstream to PCM) it stayed on the last format,
@@ -201,6 +210,7 @@ int jelly5_bs_open(int codec_id, int profile, int sample_rate, int channels)
     }
     s_carrier = s_format == Format::eac3 ? 192000 : 48000;
     s_grain = s_format == Format::eac3 ? 1024 : 256;
+    ensure_null_burst();
     send_null_bursts(h, kLeadInMs);
     jelly5_bs_reset();
     s_packer.reset(s_format);
@@ -232,7 +242,7 @@ void jelly5_bs_close(int handle)
 int jelly5_bs_active(void) { return s_active.load(); }
 const char *jelly5_bs_name(void) { return s_active.load() ? s_name : ""; }
 
-void jelly5_bs_feed(const uint8_t *data, int size, volatile int *running)
+void jelly5_bs_feed(const uint8_t *data, int size, int64_t pts_us, volatile int *running)
 {
     if (!s_active.load() || !data || size <= 0)
         return;
@@ -241,22 +251,26 @@ void jelly5_bs_feed(const uint8_t *data, int size, volatile int *running)
         s_packer.reset(s_format);
         s_packer_gen = gen;
     }
-    s_packer.feed(data, (size_t)size, -1, [&](const uint16_t *words, size_t n, int64_t) {
+    s_packer.feed(data, (size_t)size, pts_us, [&](const uint16_t *words, size_t n, int64_t bpts) {
+        if (s_first_pts_us.load() < 0 && bpts >= 0 && s_gen.load() == gen)
+            s_first_pts_us.store(bpts);
         push(words, n, gen, running);
     });
 }
+
+int64_t jelly5_bs_first_pts_us(void) { return s_first_pts_us.load(); }
 
 void jelly5_bs_gap(double seconds, volatile int *running)
 {
     if (!s_active.load())
         return;
-    static const uint16_t zero[1024 * 2] = {};
+    ensure_null_burst();
     const unsigned gen = s_gen.load();
-    /* Whole grains of zero carrier: the media samples they stand for (see pop). */
+    /* Whole grains of IEC 61937 null bursts: the media samples they stand for (see pop). */
     long grains = (long)(seconds * 48000.0 / jelly5_bs_media_samples() + 0.5);
-    evo_bt("bitstream: a %.0f ms gap in the stream, played as silence", seconds * 1000.0);
+    evo_bt("bitstream: a %.0f ms gap in the stream, played as null bursts", seconds * 1000.0);
     while (grains-- > 0)
-        push(zero, (size_t)s_grain * 2, gen, running);
+        push(reinterpret_cast<const uint16_t *>(s_null), (size_t)s_grain * 2, gen, running);
 }
 
 int jelly5_bs_buffered_ms(void)
@@ -279,12 +293,17 @@ const int16_t *jelly5_bs_pop(void)
 }
 
 int jelly5_bs_media_samples(void) { return (int)((long long)s_grain * 48000 / s_carrier); }
-const int16_t *jelly5_bs_silence(void) { return s_zero; }
+const int16_t *jelly5_bs_silence(void)
+{
+    ensure_null_burst();
+    return s_null;
+}
 
 void jelly5_bs_reset(void)
 {
     std::lock_guard<std::mutex> g(s_lock);
     s_read = s_write = s_count = 0;
+    s_first_pts_us.store(-1);
     s_gen++;
 }
 
