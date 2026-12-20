@@ -483,13 +483,28 @@ std::vector<std::string> Client::auth_headers() const
     return {h, "X-Emby-Authorization: " + h.substr(15)};
 }
 
+static std::string fnos_lower_paging(std::string path)
+{
+    auto replace_param = [&](const std::string &from, const std::string &to) {
+        for (size_t pos = 0; (pos = path.find(from, pos)) != std::string::npos; pos += to.size())
+            path.replace(pos, from.size(), to);
+    };
+    /* fnOS ignores PascalCase Limit=/StartIndex= (treating Limit as 0, emptying libraries). */
+    replace_param("&Limit=", "&limit=");
+    replace_param("&StartIndex=", "&startIndex=");
+    replace_param("?Limit=", "?limit=");
+    replace_param("?StartIndex=", "?startIndex=");
+    return path;
+}
+
 bool Client::get_json(const std::string &path, std::string *body, int timeout_s)
 {
-    HttpResponse r = tracked_request(unreachable_, "GET", server_ + path,
+    const std::string req_path = fnos_ ? fnos_lower_paging(path) : path;
+    HttpResponse r = tracked_request(unreachable_, "GET", server_ + req_path,
                                      with_header(auth_headers(), "Accept: application/json"),
                                      "", timeout_s > 0 ? timeout_s : kTimeout);
     if (!r.ok()) {
-        set_error("GET " + path + " -> " + std::to_string(r.status) + " " + r.error);
+        set_error("GET " + req_path + " -> " + std::to_string(r.status) + " " + r.error);
         return false;
     }
     *body = std::move(r.body);
