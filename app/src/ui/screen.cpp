@@ -26,6 +26,14 @@ uint32_t alpha(uint32_t c, float a)
     return ((uint32_t)(((c >> 24) & 0xff) * a + 0.5f) << 24) | (c & 0xffffff);
 }
 
+bool draw_dark_mode_background(const gfx::Rect &rect, float opacity)
+{
+    if (!settings::dark_mode())
+        return false;
+    gfx::fill(rect, alpha(0xff000000u, opacity));
+    return true;
+}
+
 float Lifts::step(const std::string &key, bool focused, float dt, bool *animating)
 {
     Lift &l = m_lift[key];
@@ -620,6 +628,10 @@ void Ambient::set(const std::string &blurhash, double now)
 
 void Ambient::draw(float dt, float dim, bool *animating)
 {
+    if (draw_dark_mode_background()) {
+        gfx::vr_world();
+        return;
+    }
     /* Settled on a new colour: start (or redirect) the fade. Back on the one a
      * fade is leaving: it turns round from where it is. */
     const bool waiting = !m_pending.empty() && (m_pending != m_cur || !m_next.empty()) && m_pending != m_next;
