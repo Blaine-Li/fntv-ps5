@@ -188,6 +188,7 @@ Item item_of(const cJSON *o)
     it.missing = str_of(o, "LocationType") == "Virtual";
     const cJSON *ud = cJSON_GetObjectItemCaseSensitive(o, "UserData");
     it.position_ticks = i64_of(ud, "PlaybackPositionTicks", 0);
+    it.last_played_utc = utc_of(str_of(ud, "LastPlayedDate"));
     it.played_percent = num_of(ud, "PlayedPercentage", 0);
     it.played = bool_of(ud, "Played");
     it.favorite = bool_of(ud, "IsFavorite");
@@ -853,6 +854,106 @@ std::vector<Item> Client::items_of(const std::string &body)
 
 std::vector<Item> Client::resume(int limit, const std::string &parent_id, std::string *raw)
 {
+    if (fnos_) {
+        /* fnOS returns HTTP 400 on /UserItems/Resume and leaves Series UserData empty;
+         * derive resumable Movies and Episodes from the actual UserData on movies and
+         * episodes (keeping at most one latest in-progress episode per series). */
+        struct Cand {
+            Item item;
+            cJSON *json = nullptr;
+        };
+        std::vector<Cand> cands;
+        auto cleanup = [&] {
+            for (Cand &c : cands)
+                cJSON_Delete(c.json);
+        };
+        auto take_array = [&](const std::string &body, bool only_movies, std::vector<std::string> *series_ids) {
+            cJSON *j = cJSON_Parse(body.c_str());
+            if (!j)
+                return;
+            const cJSON *arr = cJSON_IsArray(j) ? j : cJSON_GetObjectItemCaseSensitive(j, "Items");
+            const cJSON *it;
+            cJSON_ArrayForEach(it, arr) {
+                Item parsed = item_of(it);
+                fix_fnos_runtime(parsed);
+                if (series_ids && parsed.type == "Series" && !parsed.id.empty()) {
+                    if (std::find(series_ids->begin(), series_ids->end(), parsed.id) == series_ids->end())
+                        series_ids->push_back(parsed.id);
+                    continue;
+                }
+                if (only_movies && parsed.type != "Movie")
+                    continue;
+                if (parsed.position_ticks > 0 && !parsed.played)
+                    cands.push_back({std::move(parsed), cJSON_Duplicate(it, 1)});
+            }
+            cJSON_Delete(j);
+        };
+        if (!parent_id.empty()) {
+            for (const Item &se : seasons(parent_id)) {
+                if (se.id.empty())
+                    continue;
+                std::string body;
+                if (get_json("/Shows/" + parent_id + "/Episodes?userId=" + user_id_ +
+                                 "&fields=Overview&seasonId=" + se.id, &body, 8))
+                    take_array(body, false, nullptr);
+            }
+        } else {
+            std::vector<std::string> series_ids;
+            for (const Item &v : views()) {
+                if (v.id.empty())
+                    continue;
+                std::string body;
+                if (get_json("/Items?userId=" + user_id_ + "&parentId=" + v.id + "&limit=100&fields=" + kFields +
+                                 kImages, &body, 8))
+                    take_array(body, true, &series_ids);
+            }
+            for (const std::string &sid : series_ids) {
+                for (const Item &se : seasons(sid)) {
+                    if (se.id.empty())
+                        continue;
+                    std::string body;
+                    if (get_json("/Shows/" + sid + "/Episodes?userId=" + user_id_ +
+                                     "&fields=Overview&seasonId=" + se.id, &body, 8))
+                        take_array(body, false, nullptr);
+                }
+            }
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
+            if (a.item.last_played_utc != b.item.last_played_utc)
+                return a.item.last_played_utc > b.item.last_played_utc;
+            if (a.item.parent_index != b.item.parent_index)
+                return a.item.parent_index > b.item.parent_index;
+            return a.item.index > b.item.index;
+        });
+        std::vector<Item> out;
+        std::vector<std::string> seen_series;
+        cJSON *root = raw ? cJSON_CreateObject() : nullptr;
+        cJSON *items_arr = root ? cJSON_AddArrayToObject(root, "Items") : nullptr;
+        for (Cand &c : cands) {
+            if ((int)out.size() >= limit)
+                break;
+            if (c.item.type == "Episode" && !c.item.series_id.empty()) {
+                if (std::find(seen_series.begin(), seen_series.end(), c.item.series_id) != seen_series.end())
+                    continue;
+                seen_series.push_back(c.item.series_id);
+            }
+            if (items_arr && c.json) {
+                cJSON_AddItemToArray(items_arr, c.json);
+                c.json = nullptr;
+            }
+            out.push_back(std::move(c.item));
+        }
+        cleanup();
+        if (root) {
+            char *text = cJSON_PrintUnformatted(root);
+            if (text) {
+                *raw = text;
+                cJSON_free(text);
+            }
+            cJSON_Delete(root);
+        }
+        return out;
+    }
     std::string body;
     if (!get_json((emby() ? "/Users/" + user_id_ + "/Items/Resume?UserId=" : "/UserItems/Resume?userId=") +
                       user_id_ + "&limit=" + std::to_string(limit) +

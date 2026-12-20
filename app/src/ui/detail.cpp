@@ -144,7 +144,8 @@ Detail::Content Detail::fetch(jf::Client &c, const jf::Item &base)
         jobs.emplace_back([&] { similar = c.similar(base.id, 16); });
     if (series) {
         jobs.emplace_back([&] { seasons = c.seasons(base.id); });
-        jobs.emplace_back([&] { resume = c.resume(1, base.id); });
+        if (!c.is_fnos())   /* fnOS derives resume from all_episodes below (avoids fetching twice) */
+            jobs.emplace_back([&] { resume = c.resume(1, base.id); });
         jobs.emplace_back([&] { next = c.next_up(1, base.id); });
         jobs.emplace_back([&] { all_episodes = c.episodes(base.id, std::string()); });
     }
@@ -184,8 +185,44 @@ Detail::Content Detail::fetch(jf::Client &c, const jf::Item &base)
     } else {
         /* Play continues a started episode, else the next one, else the first. */
         std::vector<jf::Item> &t = !resume.empty() ? resume : next;
-        if (t.empty() && !out.all_episodes.empty())
-            t.push_back(out.all_episodes.front());
+        if (t.empty() && !out.all_episodes.empty()) {
+            const jf::Item *best_resume = nullptr;
+            const jf::Item *last_played = nullptr;
+            size_t last_played_idx = out.all_episodes.size();
+            for (size_t i = 0; i < out.all_episodes.size(); i++) {
+                const jf::Item &e = out.all_episodes[i];
+                if (e.position_ticks > 0 && !e.played) {
+                    if (!best_resume || e.last_played_utc > best_resume->last_played_utc ||
+                        (e.last_played_utc == best_resume->last_played_utc &&
+                         (e.parent_index > best_resume->parent_index ||
+                          (e.parent_index == best_resume->parent_index && e.index > best_resume->index))))
+                        best_resume = &e;
+                }
+                if (e.played) {
+                    if (!last_played || e.last_played_utc > last_played->last_played_utc ||
+                        (e.last_played_utc == last_played->last_played_utc && i > last_played_idx)) {
+                        last_played = &e;
+                        last_played_idx = i;
+                    }
+                }
+            }
+            if (best_resume) {
+                t.push_back(*best_resume);
+            } else if (last_played) {
+                bool found_next = false;
+                for (size_t i = last_played_idx + 1; i < out.all_episodes.size(); i++) {
+                    if (!out.all_episodes[i].played) {
+                        t.push_back(out.all_episodes[i]);
+                        found_next = true;
+                        break;
+                    }
+                }
+                if (!found_next)
+                    t.push_back(*last_played);
+            } else {
+                t.push_back(out.all_episodes.front());
+            }
+        }
         if (!t.empty()) {
             out.target = t.front();
             out.have_target = true;
@@ -773,7 +810,7 @@ void Detail::draw_top(float y0, float dt)
             if (m_view.have_target && t.type == "Episode")
                 label += "  " + ep_code(t);
             if (resume) {
-                pct = (float)t.position_ticks / (float)t.runtime_ticks;
+                pct = std::max(0.f, std::min(1.f, (float)t.position_ticks / (float)t.runtime_ticks));
                 const int left = (int)((t.runtime_ticks - t.position_ticks) / jf::kTicksPerSecond / 60);
                 if (!short_play)
                     sub = TN(std::max(1, left), "%d min igjen", "%d min igjen");

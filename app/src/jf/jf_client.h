@@ -37,6 +37,7 @@ struct Item {
     double community_rating = 0;
     int64_t runtime_ticks = 0;
     int64_t position_ticks = 0;               /* resume point */
+    int64_t last_played_utc = 0;              /* UserData.LastPlayedDate (Unix seconds, 0 if none) */
     double played_percent = 0;
     bool played = false, favorite = false;
     int local_trailers = 0;                   /* trailer files next to the title */
