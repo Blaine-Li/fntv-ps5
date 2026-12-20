@@ -234,6 +234,8 @@ Kind kind_of_key(const std::string &key);
 /* What the server answers to /System/Info/Public: Jellyfin names itself in
  * ProductName ("Jellyfin Server"); Emby has none and a version 4.x.y.z. */
 Kind kind_of_info(const std::string &product_name, const std::string &version);
+/* Display the server product. fnOS advertises its Jellyfin compatibility version. */
+std::string server_label(const std::string &name, Kind kind, bool fnos, const std::string &version);
 
 /* The addresses to try for one the viewer typed, most likely first. With a scheme it
  * is only itself; without one, a domain name tries https first (a server reached

@@ -15,6 +15,7 @@ namespace jf {
 
 struct FoundServer {
     std::string id, name, address;   /* address: "http://192.168.0.10:8096" */
+    std::string label;               /* set once the login probe identifies the product */
 };
 
 /* Asks once and gathers the answers for timeout_ms. Blocks: call off the render thread. */

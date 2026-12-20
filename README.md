@@ -1,260 +1,94 @@
 <p align="center">
-  <img src="docs/media/icon.png" alt="Jelly5" width="180"><br>
-  <b>A native Jellyfin and Emby client for jailbroken PS5 consoles.</b><br>
-  Its own GPU-drawn interface, hardware-decoded 4K HDR playback, and no browser in between.
+  <img src="docs/media/icon.png" alt="飞牛影视" width="160">
 </p>
 
-<p align="center">
-  <img alt="Platform: PS5" src="https://img.shields.io/badge/platform-PS5%20(jailbroken)-4b5bdc">
-  <img alt="Jellyfin" src="https://img.shields.io/badge/Jellyfin-client-7b5cd6">
-  <img alt="Emby" src="https://img.shields.io/badge/Emby-client-52b54b">
-  <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-555">
-  <img alt="Status: early" src="https://img.shields.io/badge/status-early%20release-c06">
-</p>
+# 飞牛影视 · fntv for PS5
 
-<p align="center">
-  <img src="docs/media/screenshot-home.webp" alt="Jelly5's home screen: a featured series' backdrop, logo and overview, with Play and More Info" width="100%">
-</p>
+`fntv-ps5` 是基于 [Jelly5](https://github.com/02dnot/Jelly5) 的开源 PS5 媒体客户端。支持飞牛影视（fnOS）、Jellyfin 和 Emby，在电视上浏览自己的媒体库，用手柄控制播放。界面由 GPU 原生绘制，播放使用 EVO/Nuvio 引擎。
 
-<table>
-  <tr>
-    <td width="33%"><img src="docs/media/screenshot-movies.webp" alt="The Movies library"></td>
-    <td width="33%"><img src="docs/media/screenshot-shows.webp" alt="The TV Shows library"></td>
-    <td width="33%"><img src="docs/media/screenshot-search.webp" alt="Search with the on-screen keyboard and suggestions"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Movies</sub></td>
-    <td align="center"><sub>TV Shows</sub></td>
-    <td align="center"><sub>Search</sub></td>
-  </tr>
-</table>
+## 功能
 
-Jelly5 brings your Jellyfin or Emby library to the PS5 as a real app: a fast, sharp interface made for the TV, and 4K HDR video played by the console's own hardware. With [Seerr](https://github.com/seerr-team/seerr), you can also request new films and series without leaving the couch.
+- **媒体库**：首页推荐、继续观看、下一集、最近添加、电影与剧集详情、分类、筛选、字母跳转和全库搜索。
+- **多账号**：保存多台服务器和多个账号，可在个人资料页切换。界面可跟随 PS5 系统语言，也可手动切换。
+- **播放**：支持多版本、音轨和字幕切换、章节、进度预览、跳过片头、自动连播、倍速、音频延时和夜间模式。在线字幕、自动对时、进度预览和跳过标记取决于片源与服务器支持。
+- **音乐与直播**：音乐支持后台播放、队列、随机、循环和歌词。直播支持电子节目单、换台以及服务器允许的录制功能。
+- **PS5 控制**：支持 DualSense、PlayStation 媒体遥控器和电视 HDMI-CEC；兼容屏幕可使用 120 Hz。
+- **PS VR2**：支持虚拟影院、部分 3D 和 180°/360° 视频，以及随转头定位的虚拟扬声器。
+- **Seerr**：可选的影片发现、搜索、请求和进度跟踪。需要独立的 Seerr 服务。
 
-**Contents:** [Features](#features) · [Installation](#installation) · [Controls](#controls) · [Emby](#emby) · [Seerr](#seerr-optional) · [Formats and limits](#formats-and-limits) · [Troubleshooting](#troubleshooting) · [Privacy](#privacy) · [Building](#building) · [Credits](#credits)
+## 安装与更新
 
-## Features
+需要一台已具备自制应用运行环境的 PS5、ShadowMount+、文件上传工具，以及一台 PS5 能访问的媒体服务器。可使用 [ps5upload](https://github.com/phantomptr/ps5upload) 或现有 FTP 客户端传文件。
 
-**Browsing**
-- Home with a hero, *Continue watching*, *Next up*, *Recently added*, recommendations and genres
-- Title pages with logo art, cast, seasons and episodes, trailers, extras and theme music, and *Tilfeldig* (shuffle) on a series: a random episode, then the rest of the series in random order
-- Movie, TV and music libraries with sorting, filters and A–Z jumping, and search across everything
-- Several users and servers, a screensaver from your own backdrops, and a liquid-glass look throughout
-- Use black background (dark mode) in Settings → Playback for black backgrounds and a small corner logo on the screensaver
-- In all 27 of the PS5's system languages, following the PS5's language (or a choice in Settings): English, Norwegian, German, French, Spanish, Italian, Portuguese, Dutch, Swedish, Danish, Finnish, Polish, Czech, Hungarian, Romanian, Greek, Russian, Ukrainian, Turkish, Arabic, Japanese, Korean, Chinese (Traditional and Simplified), Thai, Vietnamese and Indonesian
+1. 下载 [Releases](../../releases) 中的 `fntv-ps5-<版本号>.zip` 并解压。
+2. 把 `PPSA98463` 文件夹上传到 `/data/homebrew/`。安装后应能看到 `/data/homebrew/PPSA98463/eboot.bin`。
+3. 等 ShadowMount+ 注册标题，在 PS5 的「媒体」区打开应用。中文系统显示「飞牛影视」，英文系统显示「fntv for PS5」。
+4. 从发现列表选服务器，或手动输入媒体服务地址并登录。以飞牛为例，可填 `http://<飞牛地址>:8005`，端口以你的飞牛设置为准。
 
-**Playback**
-- Hardware-decoded H.264 and HEVC up to 4K with HDR10 and HLG; direct play where the PS5 can, server transcoding where it can't
-- Audio and subtitle tracks, subtitle styling and online subtitle search, and subtitles synced automatically to the film's dialogue
-- Trickplay previews, chapters, *Skip intro*, versions, and auto-play of the next episode
-- Playback speed (0.75–2×), audio delay, and a night mode for late evenings
-- Upscaling (optional): lower-resolution video sharpened to your TV's resolution, with FSR 1 or an AI network for animation
-- HDMI bitstream (optional): Dolby Digital, Dolby Digital Plus (with Atmos) and DTS go to your TV or receiver untouched
-- Resume and watched state synced with the server, and a maximum quality per server
-- A dropped connection picks up where it broke, without stopping the film
-- A read-ahead buffer of 30 seconds to 5 minutes, for networks that come and go
+ZIP 内同时提供 `PPSA98463.ffpfsc`，供支持 PFS 镜像的加载器使用。文件夹方式和镜像方式择一安装。
 
-**Live TV**
-- Your server's channels (IPTV/M3U or a tuner) in a programme guide: what's on now and next, filters for favourites, films, sport, news, kids and series, and a line where it is now
-- *Live now* on the home screen, and the guide opens on the channel you watched last
-- Change channel with L1/R1 while watching, a channel list with what's on each (△), and back to the previous channel
-- Record a programme or every episode of a series, and watch your recordings (where the server records and your account may)
+**更新时，先按 PS 键彻底关闭应用。** 等应用关闭后，把新版文件覆盖到现有 `/data/homebrew/PPSA98463/`。保留目录本身及其挂载关系，每个标题 ID 在 `/data/homebrew/` 下只留一份。新标题 `PPSA98463` 与上游 Jelly5 的 `PPSA99505` 分开注册。
 
-**Music**
-- Albums, artists, playlists and Instant Mix, playing on while you browse
-- *Now playing* with a queue, shuffle, repeat and time-synced lyrics
+卸载时，关闭应用后删除 `/data/homebrew/PPSA98463`。本地设置、账号和图片缓存存放在应用的数据目录 `/download0/jelly5`。
 
-**Made for the PS5**
-- DualSense adaptive triggers for scrubbing, and a light bar that takes the colour of what's playing
-- A 120 Hz interface where the TV supports it, the PlayStation Media Remote, and TV-remote control over HDMI-CEC
-- *Watch together* (Jellyfin SyncPlay) and remote control from other Jellyfin or Emby apps
+## 连接服务器
 
-**PS VR2**
-- Hold R3, or just put the headset on, and Jelly5 moves into the PS VR2: the menus become a room around you, with the title's art on the far wall, rows curving past your shoulders and the focused card lifting toward you
-- Films on a big curved screen in a dark room lit by the picture's edges, black bars cut away; 3D (side by side, over and under), 180° and 360° films, and the screen's size and curve in a VR format panel (L3)
-- Spatial sound: stereo and 5.1/7.1 as speakers fixed around the screen, so the sound stays put when you turn your head
-- The PS VR2 Sense controllers work like a DualSense; take the headset off and Jelly5 is back on the TV
-
-**Requests with Seerr** (optional)
-- Search, request and track films and series, a *Discover* tab, and trailers as a QR code for your phone
-
-## Installation
-
-### What you need
-
-- A **jailbroken PS5** that can load payloads, with **ShadowMount+**:
-
-  | Firmware | Jailbreak | Status |
-  | --- | --- | --- |
-  | 11.60 | Poops | Tested |
-  | 13.60 | Relapse | Works (reported by a user) |
-
-  Other firmware with the same tools should work too. If yours does (or doesn't), open an issue.
-- A way to copy files to the console: **[ps5upload](https://github.com/phantomptr/ps5upload)** (recommended), or FTP (**ftpsrv** on port 2121 or **etaHEN** on 1337) with a client such as FileZilla.
-- A **Jellyfin** server (tested with 12.1) or an **Emby** server (tested with 4.10) that the PS5 can reach.
-
-### Install
-
-1. Download `Jelly5-<version>.zip` from the [latest release](../../releases/latest) and unzip it. Inside is a folder called `PPSA99505`.
-2. Start the jailbreak with ShadowMount+ (and your FTP server, if you use FTP).
-3. Upload the `PPSA99505` folder to `/data/homebrew/` on the console, so that `/data/homebrew/PPSA99505/eboot.bin` exists. Create `/data/homebrew` first if it isn't there.
-4. After a moment, ShadowMount+ adds a **Jelly5** tile under *Media* on the home screen. If it doesn't, run your payloads again, or reboot and jailbreak again.
-5. Open Jelly5, pick your server from the list or type its address (for example `192.168.1.20:8096`), and sign in. On Jellyfin, **Quick Connect** is quickest: scan the QR code with your phone and tap *Authorize*.
-
-Jelly5 remembers your accounts. Add more users and servers from the profile picker.
-
-The zip also holds `PPSA99505.ffpfsc`, the same app as a PFS image for loaders that mount images; the folder is the tested route.
-
-### Update
-
-1. **Close Jelly5 completely first** (PS button, then close it). Replacing files under a running app can crash the console.
-2. Upload the new folder's files **over** the old ones in `/data/homebrew/PPSA99505/`.
-
-Don't delete the old folder and copy in a new one, and never keep a second folder with the same ID under `/data/homebrew`: ShadowMount+ mounts the folder, and replacing it breaks the mount. Your accounts and settings are kept.
-
-### Uninstall
-
-Close Jelly5 and delete `/data/homebrew/PPSA99505`. Its accounts, settings and image cache live in the app's own data (`/download0/jelly5`); nothing else on the console is touched.
-
-## Controls
-
-| Button | In the menus | In the player |
-| --- | --- | --- |
-| ✕ | Select | Play / pause, select |
-| ○ | Back | Hide the controls, then leave the player |
-| D-pad | Move | Show the controls; left/right seek 10 s |
-| L1 / R1 | Previous / next tab | Previous / next chapter (Live TV: channel) |
-| L2 / R2 | Previous / next letter (A–Z libraries); a day back / on (Live TV guide) | Rewind / fast forward, faster the harder you press |
-| △ | Search | Episodes (on a film: chapters; Live TV: channels) |
-| □ | Sort and filter (libraries); favourite channel (guide) | Audio and subtitles |
-| Options | Options for the selected title; hold to sort and filter in libraries (DualSense and Media Remote) | The controls |
-| Touchpad | *Now playing*, while music plays | The controls |
-| L3 | | Playback info (PS VR2: the VR format panel) |
-| R3 | Hold: into or out of PS VR2; tap: face the screen again | The same |
-
-With HDMI Device Link on the PS5 and CEC on the TV, the TV remote works too: OK is ✕ and Back is ○.
-
-In the Live TV guide, ✕ on what's on now watches the channel, ✕ on a later programme offers to record it, and Options opens the same choices on anything (also on a channel). ○ goes back to now, then to the top To jump days, press L2/R2, or go up from the channel column to the day (‹ I dag ›) and press ←/→.
-
-## Emby
-
-Jelly5 detects whether a server is Jellyfin or Emby, and the same screens work on both. It needs no Emby Premiere. On Emby:
-
-- You sign in with user name and password (Emby has no Quick Connect).
-- *Watch together*, lyrics and Jellyfin's home-screen order aren't available.
-- *Skip intro* uses Emby's intro markers, which Emby only creates with Premiere.
-- Scrubbing previews need *Thumbnail image extraction* turned on in the library's settings.
-- Without Premiere, Emby transcodes in software and without HDR tone mapping.
-- With Premiere, each PS5 user counts as one of Emby's devices.
-- Behind a reverse proxy that serves Emby under `/emby`, the plain address is enough: Jelly5 tries `/emby` itself.
-- Live TV needs Emby Premiere: without it, Emby lists no channels and the *Live TV* tab stays away.
-
-Versions before 0.4.0 don't know Emby; update if an Emby account doesn't connect.
-
-## Seerr (optional)
-
-With [Seerr](https://github.com/seerr-team/seerr) (the successor of Overseerr and Jellyseerr) 3.4 or newer, Jelly5 shows what your library is missing and lets you request it. Seerr needs Jellyfin or Emby as its media server, your user imported, and permission to request.
-
-Turn it on under *Settings* (your picture, top right) → *Seerr*:
-
-| Setting | |
+| 服务 | 连接方式与差异 |
 | --- | --- |
-| **Address** | Seerr's address on your network, e.g. `http://192.168.1.20:5055`. A public domain that only works from outside your home won't work from the PS5. |
-| **Sign-in** | *Automatic*: approve once, and Seerr signs in through your Jellyfin account from then on (Quick Connect must be on in Jellyfin). Or your *Jellyfin* / *Emby password*, or a *Seerr account*, typed once. Only Seerr's session is stored, never a password. On Emby the session lasts 30 days, then the PS5 asks you to sign in again. |
-| **Test connection** | Checks the address, the session and the pictures. |
+| 飞牛影视（fnOS） | 使用飞牛影视媒体服务的地址，通过用户名和密码登录。发现列表和设置显示「飞牛影视」，兼容接口返回的 Jellyfin 版本号会省略。 |
+| Jellyfin | 支持用户名和密码，服务器启用 Quick Connect 时可扫码授权。服务器支持时可使用 SyncPlay、媒体分段和首页栏目定制。 |
+| Emby | 使用用户名和密码。应用会尝试反向代理常用的 `/emby` 路径。进度预览依赖服务器生成缩略图，部分直播、转码和片头标记功能取决于 Emby Premiere。 |
 
-Once signed in, Seerr's results appear in Search, a *Discover* tab shows what's trending and upcoming, and title pages offer *Request*. A series you have only part of offers *Request more seasons* under Options on a season or an episode. Seerr's own "hide available / requested" settings apply. Separate 4K Radarr/Sonarr servers aren't offered.
+如果局域网发现列表没有服务器，可手动输入地址。Jellyfin 网络发现使用 UDP 7359，Docker 部署时应按服务器配置开放该端口。影片或剧集有多个版本时，可在详情页或播放器中选择。
 
-## Formats and limits
+## 常用操作
 
-| | Plays | Notes |
+| 按键 | 浏览界面 | 播放器 |
 | --- | --- | --- |
-| Video | H.264, HEVC (Main, Main 10), VP9 and older formats | H.264 4:2:2 and 4:4:4, and AV1, are transcoded by the server |
-| HDR | HDR10, HLG, HDR10+ (as HDR10), Dolby Vision (its HDR10 base layer; profile 5 rebuilt as HDR10) | With the PS5's HDR on, the TV stays in HDR while Jelly5 is open, and HDR video goes to it as HDR10 (never as Dolby Vision). With it off, HDR video is tone mapped to SDR |
-| Audio | AAC, AC3, E-AC3, TrueHD, DTS (incl. DTS-HD MA), FLAC, Opus, MP3 and more | Played as multichannel PCM; with *HDMI bitstream* on, Dolby Digital, Dolby Digital Plus and DTS go to the TV/receiver as they are (TrueHD and DTS-HD MA stay lossless PCM) |
-| Subtitles | SRT, ASS/SSA, PGS, DVD and DVB, WebVTT | Embedded or external |
-| Containers | MKV, MP4, TS/M2TS, AVI and more | No Blu-ray folders or ISO files |
-| Live TV | Channels from the server's tuners (IPTV/M3U, HDHomeRun) as MPEG-TS or HLS | Played directly where the PS5 can; interlaced (1080i, 576i) and MPEG-2 channels are deinterlaced and converted by the server. No pausing back in time (timeshift) |
+| ✕ | 确认 | 播放、暂停、确认 |
+| ○ | 返回 | 先隐藏控制层，再退出播放 |
+| 方向键 | 移动焦点 | 显示控制层，左右跳转约 10 秒 |
+| L1 / R1 | 切换标签 | 切换章节，直播时换台 |
+| L2 / R2 | 字母跳转，节目单按日切换 | 快退、快进 |
+| △ | 搜索 | 剧集、章节或直播频道 |
+| □ | 排序、筛选或收藏频道 | 音轨与字幕 |
+| Options | 打开条目菜单，长按打开库筛选 | 显示控制层 |
+| L3 | — | 播放信息，PS VR2 中打开格式面板 |
+| R3 | 长按切换 PS VR2，短按重新对正 | 同左 |
 
-Limits of the platform, not of Jelly5:
+启用 PS5 的 HDMI 装置连结和电视端的 CEC 后，也可以用电视遥控器导航。
 
-- HDMI bitstream covers Dolby Digital, Dolby Digital Plus (Atmos in DD+) and DTS core, when the TV or receiver supports them. TrueHD (incl. its Atmos) and DTS-HD MA/DTS:X play as lossless 7.1 PCM.
-- No true 24p output: the display runs at 60 or 120 Hz.
-- No 3D: side-by-side and top-and-bottom files are refused, and 3D Blu-ray (MVC) plays in 2D.
-- The app can't quit itself: close it with the PS button.
+## 播放兼容与平台限制
 
-## Troubleshooting
+- **视频**：H.264、HEVC 和支持的 VP9 片源可使用硬件解码。AV1 使用 CPU 解码，4K AV1 当前限 30 fps。超出本机能力的片源是否可播放，取决于媒体服务器的转码能力。
+- **HDR**：支持 HDR10 和 HLG。Dolby Vision Profile 5 在 GPU 上重建为 HDR10，其他支持的 Dolby Vision 流使用兼容基底层。没有原生 24 Hz 输出，画面在 60 Hz 或 120 Hz 下呈现。
+- **音频**：支持 AAC、FLAC、Opus、AC-3、E-AC-3、TrueHD 和 DTS 等格式。开启 HDMI 直通后，接收设备支持的 48 kHz Dolby Digital、Dolby Digital Plus 和 DTS Core 可走直通。TrueHD 和 DTS-HD MA 解码为多声道 PCM。
+- **字幕和容器**：支持内封及外挂字幕，包括 SRT、ASS/SSA、PGS 和 WebVTT。常见容器包括 MKV、MP4 和 TS/M2TS。支持程度以实际片源为准，蓝光目录和 ISO 不作为原盘导航播放。
+- **直播**：支持服务器提供的 MPEG-TS 或 HLS。换台、节目单、录制和频道权限取决于所连服务器。
 
-| Problem | What to do |
-| --- | --- |
-| No Jelly5 tile | Check the path is exactly `/data/homebrew/PPSA99505/eboot.bin`, then rerun ShadowMount+ or reboot and jailbreak again. |
-| The upload fails ("Text file busy") | Jelly5 is still running: close it first. |
-| Your server isn't listed | Type its address. Discovery needs UDP port 7359; in Docker, publish `7359/udp`, and in Jellyfin turn on *Enable auto discovery*. |
-| No previews when scrubbing | The server makes them. Jellyfin: turn on *Enable trickplay image extraction* in the library and run *Generate Trickplay Images*. Emby: turn on *Thumbnail image extraction*. |
-| A title won't play or stutters | Press **L3** while it plays and include that info in an issue. Over Wi-Fi, lower *Maximum quality* in the settings. |
-| The receiver shows PCM, not Dolby or Atmos | Turn on *Settings → HDMI bitstream* (and night mode off). TrueHD and DTS-HD MA always play as PCM: see *Formats and limits*. |
-| Seerr isn't answering | Use Seerr's local address (port 5055 by default) and check it with *Test connection*. |
-| Seerr's automatic sign-in fails | Seerr is older than 3.4, Quick Connect is off in Jellyfin, or your user isn't in Seerr. Use your password instead, or import the user. |
-| Seerr shows no pictures | Jelly5 loads them through Seerr's image cache, so the Seerr server needs to reach image.tmdb.org and write its cache, and a reverse proxy must pass `/imageproxy` as well as `/api`. *Test connection* shows whether they come through. Or turn on *Pictures straight from TMDB*. |
+## 构建与验证
 
-**Reporting a problem:** open an issue with your firmware, your server and its version, what you did and what happened. For playback problems, the L3 playback info helps a lot.
+支持 macOS 和 Linux。仓库的脚本会准备 PS5 Payload SDK、pacbrew 和 AV1 构建依赖。macOS 使用 Homebrew 安装的 Bash 5、LLVM、LLD、Coreutils、NASM、Meson、Ninja 和 pkgconf；Linux 依赖及版本检查见 `scripts/setup-toolchain.sh`。
 
-## Privacy
-
-Jelly5 talks to your Jellyfin or Emby server and, if you turn it on, your Seerr server, and nothing else. It doesn't contact TMDB, YouTube or other services on its own: posters come through Seerr's image cache, and trailers are a QR code your phone opens. The only exceptions are opt-in: with *Check for updates* on, it asks GitHub once per launch whether there's a newer release, and with *Pictures straight from TMDB* on, it loads Seerr's posters from TMDB's image server, as Seerr's own web page does. It keeps its accounts, settings, Seerr session (never a password) and a 96 MB image cache in its own folder, and release builds send no logs anywhere.
-
-## Building
-
-Jelly5 builds on macOS (Apple silicon or Intel) and Linux with the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) and pacbrew, which `scripts/setup-toolchain.sh` downloads (pinned by checksum) into the git-ignored `toolchain/` folder. First install:
-
-- **macOS**: `brew install llvm lld coreutils bash nasm meson ninja pkgconf` (the system's bash 3.2 is too old for the build script).
-- **Linux** (Debian/Ubuntu): `sudo apt install build-essential clang lld llvm curl unzip zip python3-venv nasm meson ninja-build pkg-config`. clang, lld and llvm must be the same version (tested with LLVM 21); set `LLVM_CONFIG` (e.g. `llvm-config-21`) if several are installed.
+在仓库根目录准备工具链，然后从 `app/` 构建。
 
 ```sh
-scripts/setup-toolchain.sh                  # once: SDK, pacbrew sysroot, host zlib, AV1 (dav1d + FFmpeg 7.1)
+bash scripts/setup-toolchain.sh
 cd app
 eval "$(../scripts/setup-toolchain.sh --env)"
-scripts/build.sh --release                  # → build/app/Jelly5-<version>.zip
+bash scripts/build.sh --release
 ```
 
-On macOS, run the build with Homebrew's bash: `"$(brew --prefix)/bin/bash" scripts/build.sh`.
+macOS 可用 `"$(brew --prefix)/bin/bash" scripts/build.sh --release` 确保使用 Homebrew Bash。构建结果在 `app/build/app/`。应用开启「检查更新」后会查询 [Blaine-Li/fntv-ps5 的 Releases](https://github.com/Blaine-Li/fntv-ps5/releases)。其他 fork 可在构建时设置 `FNTV_GITHUB_REPOSITORY=账号名/fntv-ps5`，设为空值可取消该功能。
 
-A plain `scripts/build.sh` is a development build: it reads the git-ignored `.env.local` (`JF_URL`, `PS5_HOST`, …), uses `JF_URL` as the default server, and sends a debug log over UDP to the build machine (`scripts/log.sh`). `scripts/deploy.py` uploads it to the console over FTP.
+无需媒体服务器即可运行 `app/tests/host/routes.sh`、`letters.sh`、`home_sections.sh`、`input.sh` 和 `subsymbols.sh`。提交问题时，请附 PS5 固件、加载器、媒体服务器版本及复现步骤。播放问题可加上 L3 面板里的编码、分辨率和播放方式。实机工作流见 [开发与实机验证](docs/DEVELOPMENT.md)。
 
-Tests run on the build machine (they need libcurl's headers: `libcurl4-openssl-dev` on Debian/Ubuntu, included with macOS):
+## 数据与网络
 
-- `app/tests/host/run.sh`: the client against your Jellyfin server (`JF_URL`, `JF_USER`, `JF_PASS` in `.env.local`); `run.sh emby` against Emby (`EMBY_URL`, `EMBY_USER`, `EMBY_PASS`)
-- `app/tests/host/seerr.sh`: the Seerr client (`SEERR_URL`); it sends no request unless given `--for-real`
-- `app/tests/host/routes.sh`: no server needed; checks that every Jellyfin request is the same as on `main`
-- `app/tests/host/home_sections.sh`: no server needed; how Jellyfin's home-screen order is read
+应用将账号会话、设置和缓存保存在本地。它连接你指定的媒体服务器及已启用的 Seerr。使用图片直连 TMDB 或开启检查更新时，才会访问对应的服务。正式构建关闭开发 UDP 日志。
 
-## Credits
+## 致谢与许可
 
-Jelly5 stands on the work of others in the PS5 scene and beyond:
+本项目源自 [Jelly5](https://github.com/02dnot/Jelly5)，并沿用 [Nuvio PS5](https://github.com/theghostonline/Nuvio-PS5)、[EVO Player](https://github.com/sainsaji/EVO-PLAYER-PS5) 和 [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk) 等项目的成果。其他贡献、依赖与原始版权声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-- **[Nuvio PS5](https://github.com/theghostonline/Nuvio-PS5)** by Husam Osman: the native player, its session and subtitle handling, and the app packaging toolkit
-- **[EVO Player](https://github.com/sainsaji/EVO-PLAYER-PS5)**: the media engine (demuxing, `sceVideodec2`, the AGC renderer, audio, HDR), shader tooling and much of what is known about the PS5's GPU from user space
-- **[Jelly5-IPTV](https://github.com/TheUnwelcomed/Jelly5-IPTV)** by TheUnwelcomed: a larger TCP receive buffer for streams, and the sound and picture clocks kept in step across gaps and timestamp jumps
-- **[PS5VR](https://github.com/kavera001-dev/PS5VR)** by Husam Osman: how to drive the PS VR2 (Hmd2, the tracker, the Sense controllers) from a native app, and the per-eye projection Jelly5's PS VR2 mode builds on
-- **[ps5-payload-dev SDK](https://github.com/ps5-payload-dev/sdk)** by John Törnblom and contributors, plus the pacbrew sysroot
-- **[Jelly5-Seerr](https://github.com/viviandsx/Jelly5-Seer)** by [@viviandsx](https://github.com/viviandsx): the Seerr integration (client, search, requests, Discover) and the Linux build. Thank you!
-- **[Switchfin](https://github.com/dragonflylee/switchfin)**, a reference for the Jellyfin API
-- **[OverShifted/LiquidGlass](https://github.com/OverShifted/LiquidGlass)** (MIT), whose refraction profile the glass shader follows
-- [FFmpeg](https://ffmpeg.org), [libass](https://github.com/libass/libass), FreeType, HarfBuzz, [cJSON](https://github.com/DaveGamble/cJSON), [NanoSVG](https://github.com/memononen/nanosvg), [QR Code generator](https://www.nayuki.io/page/qr-code-generator-library) by Project Nayuki, the [Unicode CLDR](https://cldr.unicode.org) (dates and language names), and the Inter, Roboto and Noto typefaces
-- The [Jellyfin](https://jellyfin.org) project, [Seerr](https://github.com/seerr-team/seerr), and [Emby](https://emby.media)'s API documentation ([Emby.SDK](https://github.com/MediaBrowser/Emby.SDK))
-
-Every component, its licence and where it is used are listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
-
-## License
-
-Jelly5 is free software under the **GNU General Public License v3.0 or later** (see [`LICENSE`](LICENSE)). Code taken from Nuvio PS5, EVO Player and other projects keeps its original notices.
-
-## Disclaimer
-
-Jelly5 is an unofficial homebrew project, provided **as is, without any warranty** of any kind, express or implied, as set out in sections 15 and 16 of the GPL. **You use it entirely at your own risk.** The authors and contributors are not responsible or liable for any damage, data loss, malfunction, account or online-service consequences, or any other harm, to your console, your devices, your data or anything else, arising from installing, using or being unable to use it.
-
-Running homebrew requires a jailbroken console, which may break Sony's terms of service and void your warranty. Whether you do so is your choice and your responsibility.
-
-Jelly5 contains no media and gives access to no content of its own: it plays what is on your own Jellyfin or Emby server. Use it only with media you have the right to watch.
-
-Jelly5 is not affiliated with or endorsed by Sony Interactive Entertainment, the Jellyfin project or Emby LLC. *PlayStation*, *PS5* and *DualSense* are trademarks of Sony Interactive Entertainment Inc. *Emby* is a trademark of Emby LLC.
+源码采用 [GPL-3.0-or-later](LICENSE) 发布。本项目由社区维护，媒体来自用户配置的服务器。软件按许可条款提供，实机环境和片源的兼容性以实际测试为准。

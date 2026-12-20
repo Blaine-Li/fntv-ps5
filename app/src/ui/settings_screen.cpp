@@ -139,7 +139,7 @@ const char *label_of(int row)
                                   T("Se etter oppdateringer"),
                                   T("Se sammen"),
                                   "Server",
-                                  T("Om Jelly5")};
+                                  T("Om 飞牛影视")};
     static_assert(sizeof labels / sizeof *labels == SettingsScreen::RowCount, "a label per row");
     return labels[row];
 }
@@ -165,6 +165,10 @@ void SettingsScreen::activate()
 
 bool SettingsScreen::shown(int r) const
 {
+#ifndef FNTV_GITHUB_REPOSITORY
+    if (r == Updates)
+        return false;
+#endif
     const jf::Features f = m_client.features();
     if (r == Together)
         return f.syncplay;
@@ -274,9 +278,7 @@ std::string SettingsScreen::value(Row r) const
         return s.local.refresh_120 ? "120 Hz" : "60 Hz";
     case Together: return syncplay::active() ? syncplay::group_name() : std::string(T("Av"));
     case ServerInfo:
-        return m_server_name.empty() ? m_client.server()
-                                     : m_server_name + "  \xC2\xB7  " +
-                                           (m_client.kind() == jf::Kind::Emby ? "Emby " : "Jellyfin ") + m_server_version;
+        return m_server_label.empty() ? m_client.server() : m_server_label;
     case About: return std::string(T("Versjon ")) + JELLY5_VERSION;
     case SeerrOn: return seerr_service::config().enabled ? T("P\xC3\xA5") : T("Av");
     case SeerrUrl: {
@@ -579,7 +581,7 @@ void SettingsScreen::draw(double, float dt)
         T("Lyd, undertekster og autoavspilling lagres på kontoen din på serveren og gjelder i alle appene du bruker med den."),
         T("Oppskalering gjør video med lavere oppløsning enn TV-en skarpere (ikke HDR). AI er laget for animasjon."),
         T("Språk følger PS5-en, eller velg her."),
-        T("Jelly5 er fri programvare (GPL-3.0) og bygger på EVO Player og Nuvio PS5.")};
+        T("飞牛影视 er fri programvare (GPL-3.0) og bygger på EVO Player og Nuvio PS5.")};
     if (seerr_service::config().enabled && seerr_service::config().tmdb_images)
         notes.push_back(T("Bilder rett fra TMDB: PS5-en henter Seerr-bildene fra TMDB, som da ser IP-adressen din."));
     else if (seerr_service::config().enabled)   /* only where it means something */

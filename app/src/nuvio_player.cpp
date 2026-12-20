@@ -1474,7 +1474,7 @@ extern "C" void nuvio_player_run(const char *json)
                      * decoder until the app is restarted. Say so. */
                     if (video_stream_index >= 0 && evo_vdec_native_hung())
                         s_osd.toast(s.req.str("decoder_hung",
-                                              "The hardware decoder stopped responding. Restart Jelly5 to use it again."),
+                                              T("Maskinvaredekoderen svarer ikke. Start 飞牛影视 på nytt for å bruke den igjen.")),
                                     now);
                     else if (play_fmt && video_stream_index >= 0 &&
                         dolby_vision_profile(play_fmt->streams[video_stream_index]->codecpar) == 5 &&

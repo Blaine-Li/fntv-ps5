@@ -67,7 +67,7 @@ def listdir(ftp, path):
 
 
 # The only trees this script may ever delete: Jelly5's own.
-OWN_PREFIXES = ("/data/homebrew/PPSA99505", "/data/homebrew/PPSA99506", "/data/homebrew/PPSA99507", "/data/jelly5-staging/")
+OWN_PREFIXES = ("/data/homebrew/PPSA98463", "/data/homebrew/PPSA99506", "/data/homebrew/PPSA99507", "/data/jelly5-staging/")
 
 
 def rm_rf(ftp, path, depth=0):

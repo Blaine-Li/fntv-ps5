@@ -312,7 +312,12 @@ void draw_drift(const gfx::Rect &full, const gfx::Texture *t, float a, double ag
     gfx::image_uv(full, t, cu - hw, cv - hv, cu + hw, cv + hv, a, 0);
 }
 
-float brand_width(float size) { return size * 880.f / 300.f; }
+static constexpr int kWordmarkWidth = 1024;
+static constexpr int kWordmarkHeight = 277;
+static constexpr float kWordmarkScale = 1.13f;
+static constexpr float kWordmarkBaseline = 0.775f;
+
+float brand_width(float size) { return size * kWordmarkScale * kWordmarkWidth / kWordmarkHeight; }
 
 const gfx::Texture *launch_backdrop()
 {
@@ -368,9 +373,7 @@ const gfx::Texture *launch_backdrop()
     return t;
 }
 
-/* The "Jelly5" wordmark (assets/brand/wordmark.png, 880x300, built into the app):
- * tall letters from y 6 to the baseline at y 231, so drawn as tall as the type size
- * it stands where "Jelly5" set in that size would. */
+/* Feiniu's horizontal mark and lettering, embedded as a transparent PNG. */
 static const gfx::Texture *wordmark()
 {
     static const gfx::Texture *t = nullptr;
@@ -379,7 +382,7 @@ static const gfx::Texture *wordmark()
         tried = true;
         const ui_asset a = ui_asset_img_wordmark();
         ui_image img;
-        if (a.data && ui_image_decode(a.data, a.size, 880, 300, &img) == 0) {
+        if (a.data && ui_image_decode(a.data, a.size, kWordmarkWidth, kWordmarkHeight, &img) == 0) {
             t = gfx::texture_from_image(&img);
             ui_image_free(&img);
         }
@@ -391,10 +394,10 @@ float draw_brand(float x, float baseline, float size, float opacity, bool glow)
 {
     const gfx::Texture *t = wordmark();
     if (!t) {   /* the asset failed: plain type */
-        return gfx::text(x, baseline, "Jelly5", {gfx::Bold, size}, alpha(kText, opacity));
+        return gfx::text(x, baseline, T("飞牛影视"), {gfx::Bold, size}, alpha(kText, opacity));
     }
-    const float h = size, w = h * 880.f / 300.f;
-    const gfx::Rect r{x, baseline - h * 231.f / 300.f, w, h};
+    const float h = size * kWordmarkScale, w = brand_width(size);
+    const gfx::Rect r{x, baseline - h * kWordmarkBaseline, w, h};
     (void)glow;   /* the wordmark carries its own soft light */
     gfx::image(r, t, opacity, 0, false);
     return w;

@@ -46,8 +46,7 @@ private:
         std::mutex lock;
         bool busy = false;
         std::string error;
-        std::string server_name, server_version, server_id;
-        jf::Kind kind = jf::Kind::Jellyfin;   /* what the check found */
+        std::string server_name, server_label, server_id;
         std::shared_ptr<jf::Client> moved;    /* it answered under /emby: the client for that address */
         std::vector<jf::PublicUser> users;
         bool checked = false;           /* the server answered: go on to the user */
@@ -56,7 +55,7 @@ private:
         std::string qc_code;
         bool qc_alive = false;
         std::vector<jf::FoundServer> found;   /* servers on the local network */
-        std::map<std::string, bool> answers;  /* found addresses asked once: did they answer there */
+        std::map<std::string, std::string> answers;  /* verified labels by address; empty on failure */
         bool scanning = false;
         unsigned gen = 0;               /* bumped when the server changes: older requests' answers are dropped */
     };

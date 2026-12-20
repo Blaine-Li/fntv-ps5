@@ -157,7 +157,7 @@ struct State {
     std::mutex lock;
     Phase phase = Phase::Connecting;
     std::string message;
-    std::string server_name, server_version;
+    std::string server_label;
     ui::HomeModel model;
     std::vector<jf::Item> views;        /* the user's libraries, in their order */
     GateRequest gate;                   /* a gate screen the main thread should open */
@@ -441,6 +441,7 @@ bool draw_connection(double now);   /* below: the note when the server is out of
 bool s_conn_down = false;
 double s_conn_back_at = -10;
 
+#ifdef FNTV_GITHUB_REPOSITORY
 /* "00.001.001" or "v0.1.1" as one comparable number (major, minor, patch). */
 long version_number(const std::string &v)
 {
@@ -449,9 +450,8 @@ long version_number(const std::string &v)
     return a * 1000000L + b * 1000L + c;
 }
 
-/* Opt-in (Innstillinger: Se etter oppdateringer): once a launch, ask GitHub for
- * the latest release and say so when there is a newer one. The only request
- * Jelly5 makes that is not to the Jellyfin server, and only when turned on. */
+/* Opt-in (Innstillinger: Se etter oppdateringer): check the configured fork
+ * once per launch and say when it has a newer release. */
 void check_for_update()
 {
     static bool asked = false;
@@ -460,8 +460,8 @@ void check_for_update()
     asked = true;
     jelly5::spawn([] {
         const jf::HttpResponse r =
-            jf::http_request("GET", "https://api.github.com/repos/02dnot/Jelly5/releases/latest",
-                             {"Accept: application/vnd.github+json", "User-Agent: Jelly5/" JELLY5_VERSION}, "", 10);
+            jf::http_request("GET", "https://api.github.com/repos/" FNTV_GITHUB_REPOSITORY "/releases/latest",
+                             {"Accept: application/vnd.github+json", "User-Agent: fntv-ps5/" JELLY5_VERSION}, "", 10);
         if (!r.ok())
             return;
         cJSON *j = cJSON_Parse(r.body.c_str());
@@ -471,11 +471,12 @@ void check_for_update()
         evo_bt("jelly5: latest release %s, this is %s", latest.c_str(), JELLY5_VERSION);
         if (!latest.empty() && version_number(latest) > version_number(JELLY5_VERSION)) {
             char msg[160];
-            std::snprintf(msg, sizeof msg, T("Jelly5 %s er tilgjengelig – se GitHub"), latest.c_str());
+            std::snprintf(msg, sizeof msg, T("飞牛影视 %s er tilgjengelig – se GitHub"), latest.c_str());
             notify(msg);
         }
     });   /* no thread: not asked this launch */
 }
+#endif
 
 /* The home screen's ingredients: the server's answers as they came, kept per user
  * (home-<user>.json) so the next start shows the same screen at once, before the
@@ -1325,8 +1326,9 @@ void use_account(jf::Client &c, unsigned session, accounts::Account a)
             c.check_subtitle_search();
             {
                 std::lock_guard<std::mutex> g(s_state.lock);
-                s_state.server_name = name;
-                s_state.server_version = version;
+                if (session == s_session)
+                    s_state.server_label = knows_kind ? jf::server_label(a.server_name, kind, c.is_fnos(), version)
+                                                      : a.server_name;
             }
             startup_mark("signed in");
             evo_bt("jelly5: signed in as %s on %s %s (%s)", c.user_name().c_str(), name.c_str(), version.c_str(),
@@ -1339,7 +1341,9 @@ void use_account(jf::Client &c, unsigned session, accounts::Account a)
             remote::start(&c, [session] { return session == s_session; });
             syncplay::attach(&c);
             load_extras(c, session);
+#ifdef FNTV_GITHUB_REPOSITORY
             check_for_update();
+#endif
             return;
         }
         const std::string err = c.last_error();
@@ -1594,7 +1598,7 @@ void start_music(const jf::Item &item, bool shuffle, const std::vector<jf::Item>
             nuvio_player_set_headless(0);
         }
         if (!ok && !*stop)
-            notify((T("Jelly5: kunne ikke spille av\n") + error).c_str());
+            notify((T("飞牛影视: kunne ikke spille av\n") + error).c_str());
         drop_stale_stops();   /* the page's Stop sent as the music ended must not reach the next player */
         s_music_on--;
     });
@@ -1623,6 +1627,7 @@ void reset_screens()
     s_nav_focus = false;
     std::lock_guard<std::mutex> g(s_state.lock);
     s_state.model = ui::HomeModel();
+    s_state.server_label.clear();
     s_state.views.clear();
     s_home_version = ~0u;
     s_state.discover = ui::HomeModel();
@@ -1782,7 +1787,7 @@ void open_tab(int tab)
     s_tab = tab;
     if (tab == ui::Nav::Settings) {
         std::lock_guard<std::mutex> g(s_state.lock);
-        s_settings->set_server_info(s_state.server_name, s_state.server_version);
+        s_settings->set_server_label(s_state.server_label);
     }
     if (tab == ui::Nav::Discover)
         refresh_discover(300);   /* where titles stand moves: fresh after five minutes */
@@ -2566,11 +2571,11 @@ void play(jf::Item item, bool from_start, bool shuffle = false, const std::vecto
     evo_agc_vr_set_swap(0);   /* (the player's VR format panel changes all three) */
     if (!jelly5_vr_active() &&
         (item.video3d.find("SideBySide") != std::string::npos || item.video3d.find("TopAndBottom") != std::string::npos)) {
-        notify(T("Jelly5: 3D-filer st\xC3\xB8ttes ikke p\xC3\xA5 PS5"));
+        notify(T("飞牛影视: 3D-filer st\xC3\xB8ttes ikke p\xC3\xA5 PS5"));
         return;
     }
     if (!resolve_playable(&item)) {
-        notify(T("Jelly5: fant ingenting å spille av her"));
+        notify(T("飞牛影视: fant ingenting å spille av her"));
         return;
     }
     if (from_start)
@@ -2579,7 +2584,7 @@ void play(jf::Item item, bool from_start, bool shuffle = false, const std::vecto
      * which live TV has not; it plays here only). */
     if (syncplay::active() && !s_group_play && item.type != "TvChannel") {
         syncplay::play(item);
-        notify(T("Jelly5: startes for hele gruppen"));
+        notify(T("飞牛影视: startes for hele gruppen"));
         return;
     }
     s_group_play = false;
@@ -2648,7 +2653,7 @@ bool start_film()
     const bool ok = w.queue.size() > 1 ? jelly5_play_queue(*s_client, w.queue, w.start, &error)
                                        : jelly5_play(*s_client, w.item, &error, w.shuffle);
     if (!ok)
-        notify((T("Jelly5: kunne ikke spille av\n") + error).c_str());
+        notify((T("飞牛影视: kunne ikke spille av\n") + error).c_str());
     nuvio_input_open(s_user);
     /* Playback blocks the UI loop: reset idle/hero timers on return so a long
      * watch does not jump straight into the screensaver or rotate the hero. */
@@ -2698,7 +2703,7 @@ bool take_resolved(State::Resolved *out)
 void play_resolved(State::Resolved &r)
 {
     if (r.queue.empty()) {
-        notify(r.remote ? T("Jelly5: fant ikke det som ble sendt") : T("Jelly5: serveren fant ingen miks her"));
+        notify(r.remote ? T("飞牛影视: fant ikke det som ble sendt") : T("飞牛影视: serveren fant ingen miks her"));
         return;
     }
     if (r.remote) {
@@ -2760,7 +2765,7 @@ int main()
             evo_bt("jelly5: import %s is NULL on this console", name);
 
     if (init_hardware() != 0) {
-        notify(T("Jelly5: skjermen kunne ikke startes"));
+        notify(T("飞牛影视: skjermen kunne ikke startes"));
         for (;;)
             usleep(1000 * 1000);
     }

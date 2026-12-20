@@ -34,11 +34,7 @@ public:
     explicit SettingsScreen(jf::Client &client) : m_client(client) {}
     ~SettingsScreen() override;   /* the keyboard's callback points here */
 
-    void set_server_info(const std::string &name, const std::string &version)
-    {
-        m_server_name = name;
-        m_server_version = version;
-    }
+    void set_server_label(const std::string &label) { m_server_label = label; }
     void activate() override;
     Action input(uint32_t pressed) override;
     void draw(double now, float dt) override;
@@ -61,7 +57,7 @@ private:
     Lifts m_lifts;
     Drop m_drop;                        /* the focus */
     bool m_animating = false;
-    std::string m_server_name, m_server_version;
+    std::string m_server_label;
 };
 
 } // namespace ui

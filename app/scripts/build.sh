@@ -2,9 +2,7 @@
 # Jelly5 (based on Nuvio PS5, Copyright (C) 2026 Husam Osman)
 # SPDX-License-Identifier: GPL-3.0-or-later
 # =============================================================================
-# app/scripts/build.sh - build the Nuvio app (PPSA99176): the web UI
-# host plus the Nuvio Player (EVO Player's playback engine, vendored in
-# engine/).
+# app/scripts/build.sh - build fntv for PS5 with the vendored EVO/Nuvio playback engine.
 #
 # Runs with the PS5 payload SDK and the pacbrew sysroot (FFmpeg, dav1d,
 # OpenSSL) set up by scripts/setup-toolchain.sh (macOS or Linux), or inside a
@@ -12,7 +10,7 @@
 #
 #   ./scripts/build.sh            # development build (in the container when
 #                                 # NUVIO_BUILD_IMAGE is set)
-#   ./scripts/build.sh --ffpfsc   # also pack PPSA99505.ffpfsc
+#   ./scripts/build.sh --ffpfsc   # also pack PPSA98463.ffpfsc
 #   ./scripts/build.sh --release  # for sharing: no .env.local server, no log
 #                                 # target, packed as .ffpfsc and .zip
 #   JELLY5_AV1=0 ./scripts/build.sh  # without AV1: the sysroot's FFmpeg 7.0,
@@ -20,7 +18,7 @@
 #                                 # FFmpeg 7.1 + libdav1d from
 #                                 # toolchain/av1-prefix, scripts/build-av1.sh)
 #
-# Output: build/app/PPSA99505/{eboot.bin, sce_sys/, sce_module/libc.prx}
+# Output: build/app/PPSA98463/{eboot.bin, sce_sys/, sce_module/libc.prx}
 # The packaging steps follow the toolkit's app packaging (player mode);
 # the loader constants and PRX stub rules there are hardware-validated.
 # =============================================================================
@@ -163,6 +161,12 @@ JELLY5_DEFS="-DJELLY5_VERSION=\\\"$(python3 -c 'import json,sys;print(json.load(
 # /download0/jelly5/remote-log.txt.
 [[ -n "${JELLY5_REMOTE_LOG:-}" ]] && JELLY5_DEFS+=" -DJELLY5_REMOTE_LOG=1"
 [[ -n "${LOG_HOST}" ]] && JELLY5_DEFS+=" -DJELLY5_LOG_HOST=\\\"${LOG_HOST}\\\" -DJELLY5_LOG_PORT=${JELLY5_LOG_PORT:-5555}"
+FNTV_GITHUB_REPOSITORY="${FNTV_GITHUB_REPOSITORY-Blaine-Li/fntv-ps5}"
+if [[ -n "${FNTV_GITHUB_REPOSITORY}" ]]; then
+    [[ "${FNTV_GITHUB_REPOSITORY}" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] ||
+        die "FNTV_GITHUB_REPOSITORY must be a GitHub owner/repository"
+    JELLY5_DEFS+=" -DFNTV_GITHUB_REPOSITORY=\\\"${FNTV_GITHUB_REPOSITORY}\\\""
+fi
 ok "log -> ${LOG_HOST:-none}:${JELLY5_LOG_PORT:-5555}, server ${JF_URL:-default}, Seerr ${SEERR_URL:-not set}"
 (( AV1_ON )) && ok "AV1: FFmpeg + dav1d from ${FF_LIB%/lib}"
 make -C "${APP_ROOT}" -j"$(nproc)" objects \
@@ -344,7 +348,8 @@ if (( FFPFSC )); then
 fi
 if (( RELEASE )); then
     VER="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["contentVersion"])' "${PARAM}")"
-    rm -f -- "${BUILD}/app/Jelly5-${VER}.zip"
+    ZIP="fntv-ps5-${VER}.zip"
+    rm -f -- "${BUILD}/app/${ZIP}"
     # The licences travel with the binaries (GPL, and the fonts' OFL).
     LIC="${BUILD}/app/licenses"
     rm -rf -- "${LIC}" && mkdir -p "${LIC}"
@@ -357,10 +362,10 @@ if (( RELEASE )); then
             "the AV1 prefix has no licence files: scripts/build-av1.sh --force"
         cp "${FF_LIB%/lib}"/share/licenses/* "${LIC}/"
     fi
-    (cd "${BUILD}/app" && zip -qr "Jelly5-${VER}.zip" "${TITLE_ID}" "${TITLE_ID}.ffpfsc" licenses)
+    (cd "${BUILD}/app" && zip -qr "${ZIP}" "${TITLE_ID}" "${TITLE_ID}.ffpfsc" licenses)
     # every entry 0777: an unpacker that keeps the stored modes would leave 0644, and the
     # console refuses to start the app (CE-107750-0)
-    python3 "${APP_ROOT}/scripts/zip-open-modes.py" "${BUILD}/app/Jelly5-${VER}.zip" >/dev/null
-    ok "release: ${BUILD#"${NUVIO_ROOT}/"}/app/Jelly5-${VER}.zip"
+    python3 "${APP_ROOT}/scripts/zip-open-modes.py" "${BUILD}/app/${ZIP}" >/dev/null
+    ok "release: ${BUILD#"${NUVIO_ROOT}/"}/app/${ZIP}"
 fi
 ok "app: ${APPDIR#"${NUVIO_ROOT}/"}/"

@@ -384,6 +384,18 @@ Kind kind_of_info(const std::string &product_name, const std::string &version)
     return !version.empty() && major > 0 && major < 10 ? Kind::Emby : Kind::Jellyfin;
 }
 
+std::string server_label(const std::string &name, Kind kind, bool fnos, const std::string &version)
+{
+    const char *product = fnos ? "飞牛影视" : kind == Kind::Emby ? "Emby" : "Jellyfin";
+    std::string label;
+    if (!name.empty() && name != product && !(fnos && name == "Jellyfin Server"))
+        label = name + "  \xC2\xB7  ";
+    label += product;
+    if (!fnos && !version.empty())
+        label += " " + version;
+    return label;
+}
+
 Features Client::features() const
 {
     Features f;

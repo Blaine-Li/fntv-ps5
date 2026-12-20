@@ -702,7 +702,7 @@ std::string request_json(jf::Client &c, const jf::Item &it, const jf::Playback &
         {"decode_failed", T("Denne videoen kunne ikke dekodes.")},
         {"did_not_start", T("Avspillingen startet ikke. Kilden er kanskje for treg eller utilgjengelig.")},
         {"audio_switch_failed", T("Kunne ikke spille av lydsporet")},
-        {"decoder_hung", T("Maskinvaredekoderen svarer ikke. Start Jelly5 på nytt for å bruke den igjen.")},
+        {"decoder_hung", T("Maskinvaredekoderen svarer ikke. Start 飞牛影视 på nytt for å bruke den igjen.")},
     };
     cJSON *strings = cJSON_CreateObject();
     for (const auto &kv : kStrings)

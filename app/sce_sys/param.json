@@ -7,10 +7,10 @@
   "attribute": 1644167168,
   "attribute2": 0,
   "attribute3": 67636288,
-  "conceptId": "99505",
+  "conceptId": "98463",
   "contentBadgeType": 1,
-  "contentId": "UP9000-PPSA99505_00-JELLY50000000000",
-  "contentVersion": "00.009.001",
+  "contentId": "UP9000-PPSA98463_00-FEINIU0000000000",
+  "contentVersion": "00.010.000",
   "downloadDataSize": 256,
   "gameIntent": {
     "permittedIntents": [
@@ -25,10 +25,13 @@
   "localizedParameters": {
     "defaultLanguage": "en-US",
     "en-US": {
-      "titleName": "Jelly5"
+      "titleName": "fntv for PS5"
     },
-    "nb-NO": {
-      "titleName": "Jelly5"
+    "zh-Hans": {
+      "titleName": "飞牛影视"
+    },
+    "zh-Hant": {
+      "titleName": "飞牛影视"
     }
   },
   "masterVersion": "01.00",
@@ -39,6 +42,6 @@
   },
   "requiredSystemSoftwareVersion": "0x0000000000000000",
   "sdkVersion": "0x0000000000000000",
-  "titleId": "PPSA99505",
+  "titleId": "PPSA98463",
   "versionFileUri": ""
 }

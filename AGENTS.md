@@ -1,6 +1,6 @@
-# Jelly5 agent instructions
+# 飞牛影视 agent instructions
 
-Jelly5 is a native Jellyfin and Emby client for jailbroken PS5s (`PPSA99505`, Media category). Its UI is GPU drawn; playback uses the vendored EVO/Nuvio engine. The project is GPL-3.0-or-later. Read the relevant code and current tests before changing behaviour. The README describes the product; this file records working rules.
+飞牛影视 is a native fnOS, Jellyfin and Emby client for jailbroken PS5s (`PPSA98463`, Media category). Its UI is GPU drawn; playback uses the vendored EVO/Nuvio engine. The project is GPL-3.0-or-later. Read the relevant code and current tests before changing behaviour. The README describes the product; this file records working rules.
 
 ## Work and review
 
@@ -22,7 +22,7 @@ Jelly5 is a native Jellyfin and Emby client for jailbroken PS5s (`PPSA99505`, Me
 
 ## PS5 safety and platform
 
-- Never deploy over a running Jelly5 process. With the current tools, ask the user to close it with the PS button and wait for confirmation; a future automated cycle must prove the title is closed from lifecycle evidence first. Update files in place under `/data/homebrew/PPSA99505`; do not replace that directory or place another folder with the same title ID under `/data/homebrew`.
+- Never deploy over a running 飞牛影视 process. With the current tools, ask the user to close it with the PS button and wait for confirmation; a future automated cycle must prove the title is closed from lifecycle evidence first. Update files in place under `/data/homebrew/PPSA98463`; do not replace that directory or place another folder with the same title ID under `/data/homebrew`.
 - The app must not call `exit()` to close itself. `opendir()` fails in its sandbox; use `evo_opendir`.
 - Use `jelly5::spawn` or `jelly5::run_all` for new async work instead of a bare `std::thread`. Handle spawn failure and capture shared lifetime in detached work. Do network work off the render thread. Decide under a mutex, then act after releasing it when the action could reacquire the same lock.
 - GPU resources must come from GPU-visible memory. `evo_direct_mem` can fall back to `malloc`; that memory must not reach the GPU. UI textures use `gfx_pool`; `gfx::texture_release` defers freeing for in-flight frames.

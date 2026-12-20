@@ -52,6 +52,7 @@ $(shell mkdir -p $(OBJDIR); echo '$(CFLAGS) | $(CXXFLAGS)' | cmp -s - $(FLAGS_ST
 
 # Fonts, icons and artwork are .incbin'd into ui_assets.o (scripts/gen_assets.py).
 -include build-assets.mk
+ASSET_FILES ?= $(wildcard assets/fonts/*.ttf) assets/brand/wordmark.png
 $(OBJDIR)/src/ui_assets.o: $(ASSET_FILES)
 
 objects: $(OBJS)

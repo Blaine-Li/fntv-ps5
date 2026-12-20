@@ -11,7 +11,6 @@
 #include "nuvio_input.h"
 #include "platform/ime.h"
 #include "app/spawn.h"
-#include "jf/jf_http.h"
 #include "evo_boot_trace.h"
 
 #include <algorithm>
@@ -201,41 +200,41 @@ void Login::scan(double now)
          * are the ones that answer where they said. One that answered is not
          * asked again while this sign-in shows; one that did not is asked again
          * at the next search (it may still be starting). */
-        std::vector<char> reachable(f.size(), 0), known(f.size(), 0), seen(f.size(), 0);
+        std::vector<char> seen(f.size(), 0);
         {
             std::lock_guard<std::mutex> g(sh->lock);
             for (size_t i = 0; i < f.size(); i++) {
                 const auto at = sh->answers.find(f[i].address);
                 seen[i] = at != sh->answers.end();
-                known[i] = reachable[i] = seen[i] && at->second;
+                if (seen[i])
+                    f[i].label = at->second;
             }
         }
         std::vector<std::function<void()>> checks;
         for (size_t i = 0; i < f.size(); i++)
-            if (!known[i])
-                checks.push_back([&f, &reachable, i] {
-                /* Not through a client: its failed requests count as the signed-in
-                 * server being gone (Client::unreachable_streak, the "no contact" note). */
-                jf::Client probe("", "", "");
-                probe.set_server(f[i].address);   /* (the address as typed ones are taken) */
-                reachable[i] = jf::http_request("GET", probe.server() + "/System/Info/Public",
-                                                {"Accept: application/json"}, "", 5).ok();
-            });
+            if (f[i].label.empty())
+                checks.push_back([&server = f[i]] {
+                    jf::Client probe("", "", "");
+                    probe.set_server(server.address);
+                    std::string name, version;
+                    jf::Kind kind = jf::Kind::Jellyfin;
+                    if (probe.public_info(&name, &version, nullptr, &kind, 5) && !version.empty())
+                        server.label = jf::server_label(name.empty() ? server.name : name, kind, probe.is_fnos(), version);
+                });
         jelly5::run_all(checks);
         {
             std::lock_guard<std::mutex> g(sh->lock);
             for (size_t i = 0; i < f.size(); i++)
-                sh->answers[f[i].address] = reachable[i];
+                sh->answers[f[i].address] = f[i].label;
         }
         for (size_t i = f.size(); i-- > 0;)
-            if (!reachable[i]) {
+            if (f[i].label.empty()) {
                 if (!seen[i])   /* (once) */
                     evo_bt("login: %s answered the search but not at %s", f[i].name.c_str(), f[i].address.c_str());
                 f.erase(f.begin() + (long)i);
             }
         std::lock_guard<std::mutex> g(sh->lock);
-        if (!f.empty() || sh->found.empty())
-            sh->found = std::move(f);
+        sh->found = std::move(f);
         sh->scanning = false;
     });
     if (!started) {
@@ -296,13 +295,12 @@ void Login::check_server()
             return;   /* another server since */
         sh->busy = false;
         if (!ok) {
-            sh->error = T("Fant ingen Jellyfin- eller Emby-server på ") + (tries.size() > 1 ? typed : c->server());
+            sh->error = T("Fant ingen støttet medieserver på ") + (tries.size() > 1 ? typed : c->server());
             return;
         }
         sh->server_name = name;
-        sh->server_version = version;
+        sh->server_label = jf::server_label(name, kind, use->is_fnos(), version);
         sh->server_id = id;
-        sh->kind = kind;
         sh->moved = use != c ? use : nullptr;
         sh->users = std::move(users);
         sh->checked = true;
@@ -547,19 +545,16 @@ void Login::draw(double now, float dt)
 {
     ime::poll();
     bool anim = false;
-    std::string error, server_name, version, code;
+    std::string error, server_label, code;
     bool busy, checked;
-    jf::Kind kind;
     std::vector<jf::PublicUser> users;
     {
         std::lock_guard<std::mutex> g(m_shared->lock);
         error = m_shared->error;
-        server_name = m_shared->server_name;
-        version = m_shared->server_version;
+        server_label = m_shared->server_label;
         code = m_shared->qc_code;
         busy = m_shared->busy;
         checked = m_shared->checked;
-        kind = m_shared->kind;
         users = m_shared->users;
         if (checked) {
             m_shared->checked = false;
@@ -607,8 +602,8 @@ void Login::draw(double now, float dt)
 
     auto lift = [&](const std::string &k, bool f) { return m_lifts.step(k, f, dt, &anim); };
     if (m_step == ServerStep) {
-        gfx::text(kX, 230, T("Koble til Jellyfin eller Emby"), {gfx::Bold, 64}, kText);
-        gfx::text(kX, 290, T("Skriv inn adressen til Jellyfin- eller Emby-serveren din, for eksempel 192.168.0.10:8096."),
+        gfx::text(kX, 230, T("Koble til en medieserver"), {gfx::Bold, 64}, kText);
+        gfx::text(kX, 290, T("Skriv inn adressen til serveren din, for eksempel 192.168.0.10:8096."),
                   {gfx::Medium, 28, 1200, 2, 38}, kText2);
         field({kX, 390, kW, 84}, "SERVER", m_server, T("https://server.no eller 192.168.1.10"), m_focus == 0, lift("srv", m_focus == 0));
         button({kX, 530, button_w(260, {T("Kobler til \xE2\x80\xA6"), T("Fortsett")}), 76},
@@ -636,8 +631,7 @@ void Login::draw(double now, float dt)
         std::vector<float> w(nf), at(nf);
         float row_w = 0;
         for (int i = 0; i < nf; i++) {
-            labels[i] = (found[i].name.empty() ? std::string(T("Server")) : found[i].name) + "  \xC2\xB7  " +
-                        host_of(found[i].address);
+            labels[i] = found[i].label + "  \xC2\xB7  " + host_of(found[i].address);
             w[i] = std::min(560.f, gfx::text_width(labels[i], {gfx::Bold, 26}) + 64);
             at[i] = row_w;
             row_w += w[i] + (i + 1 < nf ? 20 : 0);
@@ -649,8 +643,7 @@ void Login::draw(double now, float dt)
             button({fx + at[i], 712, w[i], 76}, labels[i], m_focus == 2 && m_found_col == i, 0, 1000 + i, fx - kX);
     } else if (m_step == UserStep) {
         gfx::text(kX, 230, T("Logg inn"), {gfx::Bold, 64}, kText);
-        gfx::text(kX, 286, server_name + "  \xC2\xB7  " + (kind == jf::Kind::Emby ? "Emby " : "Jellyfin ") + version +
-                               "  \xC2\xB7  " + m_server,
+        gfx::text(kX, 286, server_label + "  \xC2\xB7  " + m_server,
                   {gfx::Medium, 24, 1500}, kText3);
         float y = 340;
         const int base = users.empty() ? 0 : 1;

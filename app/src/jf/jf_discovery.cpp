@@ -105,7 +105,7 @@ std::vector<FoundServer> discover(int timeout_ms)
         cJSON *j = cJSON_Parse(buf);
         if (!j)
             continue;
-        FoundServer s{str(j, "Id"), str(j, "Name"), str(j, "Address")};
+        FoundServer s{str(j, "Id"), str(j, "Name"), str(j, "Address"), {}};
         cJSON_Delete(j);
         if (s.address.empty() || !plausible(s.address, from.sin_addr))
             continue;

@@ -198,8 +198,7 @@ const std::string &poster_blurhash(const jf::Item &it);
  * the GPU had no room. */
 const gfx::Texture *launch_backdrop();
 
-/* The brand: the mark (a rounded gradient square with a white J) and the
- * "Jelly5" wordmark, with its left edge at x and the text on baseline.
+/* The horizontal brand, with its left edge at x and the text on baseline.
  * size is the wordmark's font size. Returns the total width. */
 float draw_brand(float x, float baseline, float size, float opacity = 1.f, bool glow = false);
 
