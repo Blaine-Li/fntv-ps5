@@ -45,13 +45,8 @@ float Lifts::step(const std::string &key, bool focused, float dt, bool *animatin
 
 void draw_check(float cx, float cy, float size, uint32_t color)
 {
-    const float u = size / 20.f, d = 3.2f * u;   /* one unit; the stroke's square */
-    /* The two strokes span 27.2 x 21.2 units from (x, y - 14): centred on (cx, cy). */
-    const float x = cx - 13.6f * u, y = cy + 3.4f * u;
-    for (int s = 0; s < 6; s++)
-        gfx::fill({x + s * 1.6f * u, y - 4 * u + s * 1.6f * u, d, d}, color, d / 3);
-    for (int s = 0; s < 11; s++)
-        gfx::fill({x + 8 * u + s * 1.6f * u, y + 4 * u - s * 1.8f * u, d, d}, color, d / 3);
+    const float s = size * 1.7f;
+    gfx::icon({cx - s * 0.5f, cy - s * 0.5f, s, s}, gfx::Icon::Check, color);
 }
 
 std::string poster_url(jf::Client &c, const jf::Item &it, int width)

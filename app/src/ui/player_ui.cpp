@@ -1381,11 +1381,8 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
                 gfx::fill({ix + 9, cy + k * 8 - 1.5f, 20, 3}, fg, 1.5f);
             }
             break;
-        case Button::Tracks:     /* a speech bubble with lines */
-            gfx::fill({ix, cy - 11, 30, 21}, fg, 5);
-            gfx::fill({ix + 5, cy + 9, 7, 6}, fg, 1);
-            gfx::fill({ix + 6, cy - 5, 18, 2.5f}, alpha(0xff141418u, a), 1);
-            gfx::fill({ix + 6, cy + 1, 12, 2.5f}, alpha(0xff141418u, a), 1);
+        case Button::Tracks:     /* a speech bubble with transparent subtitle lines */
+            gfx::icon({ix, cy - 15, 30, 30}, gfx::Icon::Tracks, fg);
             break;
         case Button::Next:
             gfx::icon({ix + 1, cy - 14, 28, 28}, gfx::Icon::Next, fg);
@@ -1586,10 +1583,8 @@ void PlayerUi::draw_tracks(const NuvioStatus &st, float a)
             const bool focus = c == m_col && i == sel_row;
             const uint32_t fg = focus || selected ? kText : dim ? kText3 : kText2;
             float lx = cols[c] + 18;
-            if (selected) {   /* a check, drawn: two bars */
-                gfx::fill({lx, y + row_h / 2 - 1, 8, 3}, alpha(fg, a), 1.5f);
-                gfx::fill({lx + 6, y + row_h / 2 - 8, 3, 13}, alpha(fg, a), 1.5f);
-            }
+            if (selected)
+                gfx::icon({lx - 2, y + row_h / 2 - 12, 24, 24}, gfx::Icon::Check, alpha(fg, a));
             lx += 28;
             /* The tags on the right keep their width; the name gives way (at most half the column). */
             const float rw = right.empty() ? 0

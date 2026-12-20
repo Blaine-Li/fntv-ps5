@@ -1634,6 +1634,15 @@ Texture *make_icon_texture(Icon kind)
             case Icon::Star:
                 d = sdf_star5(u - 0.5f, 0.54f - v, 0.42f, 0.45f) - 0.02f;
                 break;
+            case Icon::Tracks: {
+                const float box = sdf_rbox(u, v, 0.50f, 0.44f, 0.39f, 0.30f, 0.14f);
+                const float tail = sdf_tri(u, v, 0.25f, 0.68f, 0.46f, 0.68f, 0.23f, 0.89f) - 0.025f;
+                const float bubble = std::min(box, tail);
+                const float l1 = sdf_seg(u, v, 0.29f, 0.36f, 0.71f, 0.36f) - 0.042f;
+                const float l2 = sdf_seg(u, v, 0.29f, 0.53f, 0.57f, 0.53f) - 0.042f;
+                d = std::max(bubble, -std::min(l1, l2));
+                break;
+            }
             }
             const float a = std::max(0.f, std::min(1.f, 0.5f - d / aa));
             const uint32_t v8 = (uint32_t)(a * 255.f + 0.5f);
@@ -1647,9 +1656,9 @@ Texture *make_icon_texture(Icon kind)
 
 void icon(const Rect &r, Icon kind, uint32_t color)
 {
-    static Texture *s_icons[8] = {};
+    static Texture *s_icons[9] = {};
     const size_t idx = (size_t)kind;
-    if (idx >= 8 || r.w <= 0 || r.h <= 0)
+    if (idx >= 9 || r.w <= 0 || r.h <= 0)
         return;
     if (!s_icons[idx])
         s_icons[idx] = make_icon_texture(kind);

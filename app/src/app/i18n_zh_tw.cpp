@@ -343,6 +343,7 @@ const std::unordered_map<std::string, const char *> &chinese_traditional_table()
         {"Japansk", "日語"},
         {"Koreansk", "韓語"},
         {"Kinesisk", "中文"},
+        {"Forenklet kinesisk", "簡體中文"},
         {"Portugisisk", "葡萄牙語"},
         {"Russisk", "俄語"},
         {"Nederlandsk", "荷蘭語"},

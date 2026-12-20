@@ -677,16 +677,49 @@ void auto_select_subtitles(Session &s)
             return;
         }
     }
+    auto lower_str = [](std::string str) {
+        for (char &ch : str)
+            ch = (char)std::tolower((unsigned char)ch);
+        return str;
+    };
+    auto is_zh_hans = [](const std::string &k) {
+        return k == "zh-cn" || k == "zh-hans" || k == "zh-sg" || k == "chs" || k == "sc";
+    };
+    auto is_zh_base = [](const std::string &k) {
+        return k == "zh" || k.rfind("zh-", 0) == 0 || k == "chs" || k == "cht" || k == "sc" || k == "tc";
+    };
     auto find = [&](const std::string &lang, bool forced_only) {
         const std::string key = nuvio_language_key(lang);
+        const bool want_hans = is_zh_hans(key);
         int best = -1, best_score = -1;
         for (int i = 0; i < n; i++) {
             nuvio_sub_track t;
             if (nuvio_subs_track(i, &t) != 0 || t.state != 1)
                 continue;
-            if (nuvio_language_key(t.lang) != key || forced_only != (t.forced != 0))
+            const std::string tkey = nuvio_language_key(t.lang);
+            const bool lang_ok = want_hans ? is_zh_base(tkey) : (tkey == key);
+            if (!lang_ok || forced_only != (t.forced != 0))
                 continue;
-            const int score = (t.external ? 0 : 20) + (t.hearing_impaired ? 0 : 5) +
+            int script_bonus = 0;
+            if (want_hans) {
+                const std::string tl = lower_str(t.lang), tt = lower_str(t.title);
+                const bool is_simp = tl.find("cn") != std::string::npos || tl.find("hans") != std::string::npos ||
+                                     tl.find("chs") != std::string::npos || tl.find("sg") != std::string::npos ||
+                                     tt.find("simplified") != std::string::npos || tt.find("hans") != std::string::npos ||
+                                     tt.find("chs") != std::string::npos || tt.find("zh-cn") != std::string::npos ||
+                                     tt.find("zh_cn") != std::string::npos || tt.find("\xE7\xAE\x80\xE4\xBD\x93") != std::string::npos ||
+                                     tt.find("\xE7\xAE\x80\xE4\xB8\xAD") != std::string::npos;
+                const bool is_trad = tl.find("tw") != std::string::npos || tl.find("hk") != std::string::npos ||
+                                     tl.find("hant") != std::string::npos || tl.find("cht") != std::string::npos ||
+                                     tt.find("traditional") != std::string::npos || tt.find("hant") != std::string::npos ||
+                                     tt.find("cht") != std::string::npos || tt.find("zh-tw") != std::string::npos ||
+                                     tt.find("zh-hk") != std::string::npos || tt.find("big5") != std::string::npos ||
+                                     tt.find("\xE7\xB9\x81\xE4\xBD\x93") != std::string::npos ||
+                                     tt.find("\xE7\xB9\x81\xE9\xAB\x94") != std::string::npos ||
+                                     tt.find("\xE7\xB9\x81\xE4\xB8\xAD") != std::string::npos;
+                script_bonus = is_simp && !is_trad ? 80 : is_trad && !is_simp ? 0 : 40;
+            }
+            const int score = script_bonus + (t.external ? 0 : 20) + (t.hearing_impaired ? 0 : 5) +
                               (t.is_default ? 2 : 0) + (t.bitmap ? 0 : 1);
             if (score > best_score) {
                 best_score = score;

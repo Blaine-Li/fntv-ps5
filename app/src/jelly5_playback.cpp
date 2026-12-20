@@ -603,6 +603,8 @@ std::string request_json(jf::Client &c, const jf::Item &it, const jf::Playback &
             l.push_back(first);
         if (first == "nor" || first == "nob" || first == "nno")
             l.insert(l.end(), {"nob", "nor", "no", "nb"});
+        else if (first == "zh-CN" || first == "zh-Hans" || first == "chi" || first == "zho")
+            l.insert(l.end(), {"zh-Hans", "chi", "zho", "zh"});
         for (const auto &x : l)
             cJSON_AddItemToArray(arr, cJSON_CreateString(x.c_str()));
     };

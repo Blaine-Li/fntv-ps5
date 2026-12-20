@@ -31,10 +31,12 @@ struct Lang {
     const char *code, *name;
 };
 /* ISO 639-2 codes, as Jellyfin stores them. "" = no preference. */
-const Lang kLangs[] = {{"", "Ingen preferanse"}, {"nor", "Norsk"},   {"eng", "Engelsk"}, {"swe", "Svensk"},
-                       {"dan", "Dansk"},          {"fin", "Finsk"},   {"ger", "Tysk"},    {"fre", "Fransk"},
-                       {"spa", "Spansk"},         {"ita", "Italiensk"}, {"jpn", "Japansk"}, {"kor", "Koreansk"}};
-constexpr int kNumLangs = 12;
+const Lang kLangs[] = {{"", "Ingen preferanse"}, {"nor", "Norsk"},     {"eng", "Engelsk"},
+                       {"swe", "Svensk"},          {"dan", "Dansk"},     {"fin", "Finsk"},
+                       {"ger", "Tysk"},            {"fre", "Fransk"},    {"spa", "Spansk"},
+                       {"ita", "Italiensk"},       {"jpn", "Japansk"},   {"kor", "Koreansk"},
+                       {"zh-CN", "Forenklet kinesisk"}};
+constexpr int kNumLangs = 13;
 
 struct Mode {
     const char *code, *name;
