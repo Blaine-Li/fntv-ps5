@@ -1557,16 +1557,39 @@ std::vector<Item> Client::instant_mix(const std::string &id, int limit)
 bool Client::set_played(const std::string &id, bool played)
 {
     HttpResponse r = tracked_request(unreachable_, played ? "POST" : "DELETE",
-                                  server_ + (emby() ? "/Users/" + user_id_ + "/PlayedItems/" + id
-                                                    : "/UserPlayedItems/" + id + "?userId=" + user_id_),
+                                  server_ + ((emby() || fnos_) ? "/Users/" + user_id_ + "/PlayedItems/" + id
+                                                               : "/UserPlayedItems/" + id + "?userId=" + user_id_),
                                   auth_headers(), "", kTimeout);
     return r.ok();
 }
+
+static std::string report_body(const Playback &pb, int64_t position_ticks, bool paused, bool with_method,
+                               int audio_index = -1, int subtitle_index = -2);
 
 /* Jellyfin's resume list is everything with a position: clearing it removes the title
  * (as "Remove from Continue Watching" does in Jellyfin's own clients). */
 bool Client::clear_position(const std::string &id)
 {
+    if (fnos_) {
+        /* fnOS ignores /UserItems/{id}/UserData (SPA HTML fallback); sending Stopped
+         * with PositionTicks 0 and the real MediaSourceId clears PlaybackPositionTicks. */
+        std::string pb_body, ms_id, session;
+        if (get_json("/Items/" + id + "/PlaybackInfo?userId=" + user_id_, &pb_body, 8)) {
+            cJSON *j = cJSON_Parse(pb_body.c_str());
+            session = str_of(j, "PlaySessionId");
+            const cJSON *arr = cJSON_GetObjectItemCaseSensitive(j, "MediaSources");
+            const cJSON *ms0 = cJSON_GetArrayItem(arr, 0);
+            ms_id = str_of(ms0, "Id");
+            cJSON_Delete(j);
+        }
+        if (ms_id.empty())
+            return false;
+        Playback pb;
+        pb.item_id = id;
+        pb.media_source_id = ms_id;
+        pb.play_session_id = session;
+        return post_json("/Sessions/Playing/Stopped", report_body(pb, 0, false, false), nullptr);
+    }
     return post_json(emby() ? "/Users/" + user_id_ + "/Items/" + id + "/UserData"
                             : "/UserItems/" + id + "/UserData?userId=" + user_id_,
                      "{\"PlaybackPositionTicks\":0}", nullptr);
@@ -2359,7 +2382,7 @@ void Client::close_live_stream(const Playback &pb)
 
 /* With cJSON: the ids come from the server and are escaped, not pasted in. */
 static std::string report_body(const Playback &pb, int64_t position_ticks, bool paused, bool with_method,
-                               int audio_index = -1, int subtitle_index = -2)
+                               int audio_index, int subtitle_index)
 {
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "ItemId", pb.item_id.c_str());
@@ -2397,7 +2420,33 @@ bool Client::report_progress(const Playback &pb, int64_t position_ticks, bool pa
 
 bool Client::report_stopped(const Playback &pb, int64_t position_ticks)
 {
-    return post_json("/Sessions/Playing/Stopped", report_body(pb, position_ticks, false, false), nullptr);
+    const std::string body = report_body(pb, position_ticks, false, false);
+    if (!post_json("/Sessions/Playing/Stopped", body, nullptr))
+        return false;
+    if (fnos_ && position_ticks > 0 && !pb.live && !pb.item_id.empty()) {
+        /* fnOS returns HTTP 204 and silently ignores /Sessions/Playing/Stopped when an
+         * item has no existing UserData row (PlayCount == 0). Bootstrapping the row via
+         * POST+DELETE /Users/{uid}/PlayedItems/{id} keeps Played=false while letting
+         * fnOS persist PlaybackPositionTicks on the re-sent Stopped report. */
+        std::string check_body;
+        if (get_json("/Users/" + user_id_ + "/Items/" + pb.item_id, &check_body, 8)) {
+            cJSON *j = cJSON_Parse(check_body.c_str());
+            const cJSON *ud = cJSON_GetObjectItemCaseSensitive(j, "UserData");
+            const bool uninitialized = ud && int_of(ud, "PlayCount", 0) == 0 &&
+                                       i64_of(ud, "PlaybackPositionTicks", 0) == 0 &&
+                                       !bool_of(ud, "Played");
+            cJSON_Delete(j);
+            if (uninitialized) {
+                if (set_played(pb.item_id, true)) {
+                    const bool unmarked = set_played(pb.item_id, false);
+                    if (unmarked)
+                        return post_json("/Sessions/Playing/Stopped", body, nullptr);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 void Client::stop_encoding(const Playback &pb)
