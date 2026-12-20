@@ -700,6 +700,9 @@ static void tune_load(void)
 /* Set around an on-demand 4K bring-up of a shallow-pipeline (10-bit) slot;
  * 0 = use the descriptor's own depth. See the resize path. */
 static int s_depth_override = 0;
+/* Set around an on-demand bring-up when a 4K HEVC stream's SPS declares a
+ * larger DPB than Level 5.1's default 6 (e.g. Backrooms: 7). */
+static int s_dpb_override = 0;
 
 static int slot_bringup(struct dec_slot *s, const nat_codec_desc *d,
                         int w, int h, const char **stage)
@@ -748,7 +751,8 @@ static int slot_bringup(struct dec_slot *s, const nat_codec_desc *d,
     config.max_width            = w;
     config.max_height           = h;
     config.max_dpb_frames       = g_tune.dpb > 0 ? g_tune.dpb
-                                                 : SCE_VIDEODEC2_AUTO_FRAMES;   /* decoder self-sizes */
+                                  : s_dpb_override > 0 ? s_dpb_override
+                                                       : SCE_VIDEODEC2_AUTO_FRAMES;   /* decoder self-sizes */
     config.pipeline_depth       = (uint32_t)(g_tune.depth > 0 ? g_tune.depth
                                              : s_depth_override > 0 ? s_depth_override
                                                                     : d->pipeline_depth);
@@ -763,11 +767,15 @@ static int slot_bringup(struct dec_slot *s, const nat_codec_desc *d,
      * unverified in sce_videodec2.h, and HEVC's max_level x30 scale is inferred
      * from ProsperoLight rather than measured. */
     note("EVO vdec native: %s config codec_type=%u profile=%u max_level=%d "
-         "max=%dx%d dpb=auto depth=%u",
+         "max=%dx%d dpb=%d depth=%u",
          d->tag, (unsigned)config.codec_type, (unsigned)config.profile,
-         (int)config.max_level, w, h, (unsigned)config.pipeline_depth);
+         (int)config.max_level, w, h, (int)config.max_dpb_frames,
+         (unsigned)config.pipeline_depth);
     STAGE("QueryDecoderMemoryInfo");
     if ((rc = sceVideodec2QueryDecoderMemoryInfo(&config, &mem)) != 0) return rc;
+    note("EVO vdec native: %s need cpu=%zuMB gpu=%zuMB cpu_gpu=%zuMB frame=%zuKB",
+         d->tag, (size_t)mem.cpu_size >> 20, (size_t)mem.gpu_size >> 20,
+         (size_t)mem.cpu_gpu_size >> 20, (size_t)mem.max_frame_size >> 10);
 
     s->cpu_map = align16k((size_t)mem.cpu_size);
     STAGE("MapNamedFlexibleMemory");
@@ -1605,12 +1613,22 @@ static int decode_one(evo_vdec_native *n, const uint8_t *au, int size,
         n->need_irap = rc != 0;   /* refused: hold its dependents (see above) */
     if (rc != 0) {
         n->dec_fails++;
-        if (!n->first_err_logged) {
+        if (!n->first_err_logged || n->dec_fails <= 5) {
             n->first_err_logged = 1;
-            note("EVO vdec native: Decode FAIL #%u rc=0x%08x err=%u acc=%u au=%dB "
-                 "valid=%u %ux%u", n->dec_calls, (unsigned)rc, (unsigned)out.error,
-                 (unsigned)fb.accepted, size, (unsigned)out.valid,
-                 out.width, out.height);
+            char t[96];
+            int len = 0, nn = 0;
+            for (int i = 0; i + 4 < size && nn < 16 && len < (int)sizeof t - 6; i++) {
+                if (slot_mem[i] || slot_mem[i + 1]) continue;
+                int pl = slot_mem[i + 2] == 1 ? i + 3 : (slot_mem[i + 2] == 0 && slot_mem[i + 3] == 1) ? i + 4 : -1;
+                if (pl < 0 || pl >= size) continue;
+                len += snprintf(t + len, sizeof t - len, "%d,", (slot_mem[pl] >> 1) & 0x3f);
+                nn++;
+                i = pl;
+            }
+            note("EVO vdec native: Decode FAIL #%u (fail %u) rc=0x%08x err=%u acc=%u au=%dB "
+                 "valid=%u %ux%u nals=%s", n->dec_calls, n->dec_fails, (unsigned)rc,
+                 (unsigned)out.error, (unsigned)fb.accepted, size, (unsigned)out.valid,
+                 out.width, out.height, len ? t : "-");
         }
         /*
          * Not yet fatal if nothing has come out since the flush. Starting
@@ -1792,6 +1810,78 @@ static int hevc_pps_tiles(const uint8_t *payload, int len, unsigned *cols, unsig
     return 1;
 }
 
+/* sps_max_dec_pic_buffering_minus1[i] + 1 from an HEVC SPS (payload after NAL header). */
+static int hevc_sps_max_dpb(const uint8_t *payload, int len)
+{
+    ps_bits b = { payload, len, 0, 0, 0 };
+    ps_u(&b, 4);                                 /* vps_id */
+    const unsigned max_sub = ps_u(&b, 3);        /* sps_max_sub_layers_minus1 */
+    ps_u(&b, 1);                                 /* temporal_id_nesting_flag */
+    /* profile_tier_level(1, max_sub) */
+    ps_u(&b, 2); ps_u(&b, 1); ps_u(&b, 5);
+    ps_u(&b, 32);
+    ps_u(&b, 24); ps_u(&b, 24);                  /* 48 constraint bits */
+    ps_u(&b, 8);                                 /* general_level_idc */
+    for (unsigned i = 0; i < max_sub; i++)
+        ps_u(&b, 2);                             /* sub_layer_profile/level_present */
+    if (max_sub > 0)
+        for (unsigned i = max_sub; i < 8; i++)
+            ps_u(&b, 2);
+    ps_ue(&b);                                   /* sps_id */
+    if (ps_ue(&b) == 3)                          /* chroma_format_idc */
+        ps_u(&b, 1);                             /* separate_colour_plane_flag */
+    ps_ue(&b); ps_ue(&b);                        /* pic_width/height_in_luma_samples */
+    if (ps_u(&b, 1)) {                           /* conformance_window_flag */
+        ps_ue(&b); ps_ue(&b); ps_ue(&b); ps_ue(&b);
+    }
+    ps_ue(&b); ps_ue(&b);                        /* bit_depth luma/chroma */
+    ps_ue(&b);                                   /* log2_max_pic_order_cnt_lsb_minus4 */
+    const unsigned sub_ord = ps_u(&b, 1);
+    unsigned max_dpb = 0;
+    for (unsigned i = sub_ord ? 0 : max_sub; i <= max_sub; i++) {
+        const unsigned dpb = ps_ue(&b) + 1;
+        ps_ue(&b); ps_ue(&b);                    /* reorder, latency */
+        if (dpb > max_dpb)
+            max_dpb = dpb;
+    }
+    return (int)max_dpb;
+}
+
+static int hevc_extradata_max_dpb(const uint8_t *x, int n)
+{
+    if (!x || n < 4)
+        return 0;
+    if (x[0] == 0 && x[1] == 0 && (x[2] == 1 || (x[2] == 0 && x[3] == 1))) {
+        for (int i = 0; i + 4 < n; i++) {
+            if (x[i] || x[i + 1] || x[i + 2] != 1)
+                continue;
+            const int nal = i + 3;
+            if (((x[nal] >> 1) & 0x3f) == 33)
+                return hevc_sps_max_dpb(x + nal + 2, n - nal - 2);
+        }
+        return 0;
+    }
+    if (n < 23)
+        return 0;
+    int pos = 23;
+    const int arrays = x[22];
+    for (int a = 0; a < arrays && pos + 3 <= n; a++) {
+        const int type = x[pos] & 0x3f;
+        const int count = (x[pos + 1] << 8) | x[pos + 2];
+        pos += 3;
+        for (int k = 0; k < count && pos + 2 <= n; k++) {
+            const int len = (x[pos] << 8) | x[pos + 1];
+            pos += 2;
+            if (pos + len > n)
+                return 0;
+            if (type == 33 && len > 2)
+                return hevc_sps_max_dpb(x + pos + 2, len - 2);
+            pos += len;
+        }
+    }
+    return 0;
+}
+
 /*
  * Whether an HEVC stream codes its pictures in tiles, from the PPS in its
  * extradata (hvcC, or Annex B).
@@ -1900,12 +1990,25 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
      * then refuses above 1080p, as before). The likeliest cause is flexible
      * memory fragmented by earlier grow/shrink cycles rather than exhausted.
      */
-    if (((uint32_t)w > slot->max_w || (uint32_t)h > slot->max_h) &&
-        (uint32_t)w <= cap_w && (uint32_t)h <= cap_h) {
+    /* If a 4K HEVC stream's SPS requests more DPB frames than Level 5.1's
+     * default 6 (e.g. Backrooms: max_dec_pic_buffering=7), ask sceVideodec2 for
+     * that DPB size directly instead of Level 6.1 (which over-allocates GPU
+     * memory and fails with 0x80020023). */
+    int want_dpb = 0;
+    if (d->codec_type == SCE_VIDEODEC2_CODEC_HEVC && g_tune.dpb <= 0) {
+        const int sps_dpb = hevc_extradata_max_dpb(par->extradata, par->extradata_size);
+        if (sps_dpb > 6 && sps_dpb <= 16)
+            want_dpb = sps_dpb;
+    }
+    const int need_resize = ((uint32_t)w > slot->max_w || (uint32_t)h > slot->max_h) &&
+                            (uint32_t)w <= cap_w && (uint32_t)h <= cap_h;
+    const int need_dpb = want_dpb > 0 && slot->cfg.max_dpb_frames != want_dpb &&
+                         (uint32_t)w <= cap_w && (uint32_t)h <= cap_h;
+    if (need_resize || need_dpb) {
         uint32_t old_w = slot->max_w;
         uint32_t old_h = slot->max_h;
-        note("EVO vdec native: resizing %s slot %ux%u -> %dx%d on demand",
-             d->tag, old_w, old_h, w, h);
+        note("EVO vdec native: resizing %s slot %ux%u -> %dx%d (want_dpb=%d) on demand",
+             d->tag, old_w, old_h, w, h, want_dpb);
         slot_teardown(slot);
         const char *stage = "?";
         /*
@@ -1920,19 +2023,37 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
         const int deepen = d->pipeline_depth < DECODE_INPUT_QUEUE_DEPTH &&
                            (w > 1920 || h > 1088);
         s_depth_override = deepen ? DECODE_INPUT_QUEUE_DEPTH : 0;
+        s_dpb_override = want_dpb;
         int rc = slot_bringup(slot, d, w, h, &stage);
         if (rc != 0 && deepen) {
-            note("EVO vdec native: %s %dx%d at depth %d failed at [%s] rc=0x%08x - retrying at depth %d",
-                 d->tag, w, h, (int)DECODE_INPUT_QUEUE_DEPTH, stage, (unsigned)rc, d->pipeline_depth);
+            note("EVO vdec native: %s %dx%d at depth %d (dpb %d) failed at [%s] rc=0x%08x - retrying at depth %d",
+                 d->tag, w, h, (int)DECODE_INPUT_QUEUE_DEPTH, want_dpb, stage, (unsigned)rc, d->pipeline_depth);
             slot_teardown(slot);
             s_depth_override = 0;
             stage = "?";
             rc = slot_bringup(slot, d, w, h, &stage);
         }
+        if (rc != 0 && want_dpb > 0) {
+            note("EVO vdec native: %s %dx%d at dpb %d failed at [%s] rc=0x%08x - retrying auto dpb",
+                 d->tag, w, h, want_dpb, stage, (unsigned)rc);
+            slot_teardown(slot);
+            s_dpb_override = 0;
+            s_depth_override = deepen ? DECODE_INPUT_QUEUE_DEPTH : 0;
+            stage = "?";
+            rc = slot_bringup(slot, d, w, h, &stage);
+            if (rc != 0 && deepen) {
+                slot_teardown(slot);
+                s_depth_override = 0;
+                stage = "?";
+                rc = slot_bringup(slot, d, w, h, &stage);
+            }
+        }
         s_depth_override = 0;
+        s_dpb_override = 0;
         if (rc == 0) {
             slot->ready = 1;
-            note("EVO vdec native: on-demand resize %s to %dx%d OK", d->tag, w, h);
+            note("EVO vdec native: on-demand resize %s to %dx%d (dpb=%d) OK",
+                 d->tag, w, h, (int)slot->cfg.max_dpb_frames);
         } else {
             note("EVO vdec native: on-demand resize %s to %dx%d FAILED at [%s] rc=0x%08x - restoring %ux%u",
                  d->tag, w, h, stage, (unsigned)rc, old_w, old_h);
