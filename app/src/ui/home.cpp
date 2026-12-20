@@ -656,8 +656,7 @@ void Home::draw_info(const jf::Item &it, float bottom, bool hero, float a)
                 const uint32_t fg = kText;
                 const float px = r.x + 40, py = r.y + r.h / 2;
                 if (b == 0) {
-                    for (int i = 0; i < 14; i++)   /* play glyph */
-                        gfx::fill({px + i * 1.5f, py - (14 - i) * 1.0f, 1.5f, (14 - i) * 2.0f}, alpha(fg, a));
+                    gfx::icon({px - 2, py - 15, 30, 30}, gfx::Icon::Play, alpha(fg, a));
                 } else {                         /* info glyph: a disc with an "i" */
                     gfx::fill({px - 2, py - 15, 30, 30}, alpha(fg, a), 15);
                     gfx::fill({px + 11.5f, py - 8, 3, 3}, alpha(0xff0b0b0fu, a), 1.5f);

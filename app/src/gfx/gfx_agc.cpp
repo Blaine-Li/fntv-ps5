@@ -983,17 +983,19 @@ static bool blur_pass(const Texture &src, float sigma, bool horizontal, int norm
 /* The liquid glass pane in one pass (app/shaders/liquid_glass.pipe) over the
  * scissored pane: refraction at the rim, vibrancy, tint, lit rim and sheen. */
 /* Before a pass samples what the pass before it drew (the screen, then each blur
- * layer): a real barrier, so the GPU never reads a half-written surface (that read
- * showed as pixel noise on the glass). The fence word lives in the frame's ring. */
+ * layer): flush CB colour tiles out to DRAM first (event 45), then a full
+ * CACHE_FLUSH_AND_INV_TS + WAIT_REG_MEM barrier (matching evo_agc_runtime.c's
+ * VR_BARRIER). Without the CB flush, last-drawn tiles can stay in cache and
+ * appear as stale mosaic squares on glass. */
 static void gpu_barrier()
 {
+    evo_agc_flush_color_target();
     SceAgcCommandBuffer *cb = evo_agc_runtime_get_current_cb();
     evo_agc_transient_ring_t *ring = evo_agc_runtime_get_transient_ring();
     evo_agc_transient_slice_t f;
-    if (!cb || !ring ||
-        evo_agc_transient_ring_alloc(ring, evo_agc_runtime_get_current_slot(), 8, 8, &f) != EVO_AGC_TRANSIENT_OK ||
-        evo_agc_writer_wait_idle(cb, f.gpu_addr, (volatile uint32_t *)f.cpu, 1) != 0)
-        evo_agc_flush_color_target();   /* no room: at least the flush, as before */
+    if (cb && ring &&
+        evo_agc_transient_ring_alloc(ring, evo_agc_runtime_get_current_slot(), 8, 8, &f) == EVO_AGC_TRANSIENT_OK)
+        evo_agc_writer_wait_idle(cb, f.gpu_addr, (volatile uint32_t *)f.cpu, 1);
 }
 
 static float s_light_x = -0.55f, s_light_y = -0.83f;
@@ -1525,6 +1527,136 @@ float text(float x, float baseline, const std::string &s, const TextStyle &st_in
     const uint32_t c = premul(color);
     quad(r, e.tex, 0, 0, 1, 1, c, c, c, c, 0);
     return e.advance;
+}
+
+namespace {
+
+float sdf_dot2(float x, float y) { return x * x + y * y; }
+
+float sdf_seg(float px, float py, float ax, float ay, float bx, float by)
+{
+    const float pax = px - ax, pay = py - ay;
+    const float bax = bx - ax, bay = by - ay;
+    const float h = std::max(0.f, std::min(1.f, (pax * bax + pay * bay) / sdf_dot2(bax, bay)));
+    return std::hypot(pax - bax * h, pay - bay * h);
+}
+
+float sdf_tri(float px, float py, float ax, float ay, float bx, float by, float cx, float cy)
+{
+    const float d = std::min({sdf_seg(px, py, ax, ay, bx, by),
+                              sdf_seg(px, py, bx, by, cx, cy),
+                              sdf_seg(px, py, cx, cy, ax, ay)});
+    auto cross = [](float x1, float y1, float x2, float y2) { return x1 * y2 - y1 * x2; };
+    const float s1 = cross(bx - ax, by - ay, px - ax, py - ay);
+    const float s2 = cross(cx - bx, cy - by, px - bx, py - by);
+    const float s3 = cross(ax - cx, ay - cy, px - cx, py - cy);
+    const bool inside = (s1 >= 0.f && s2 >= 0.f && s3 >= 0.f) || (s1 <= 0.f && s2 <= 0.f && s3 <= 0.f);
+    return inside ? -d : d;
+}
+
+float sdf_rbox(float px, float py, float cx, float cy, float hx, float hy, float r)
+{
+    const float qx = std::fabs(px - cx) - (hx - r);
+    const float qy = std::fabs(py - cy) - (hy - r);
+    return std::hypot(std::max(qx, 0.f), std::max(qy, 0.f)) + std::min(std::max(qx, qy), 0.f) - r;
+}
+
+float sdf_heart(float x, float y)
+{
+    const float px = std::fabs(x), py = y;
+    if (py + px > 1.f)
+        return std::hypot(px - 0.25f, py - 0.75f) - std::sqrt(2.f) * 0.25f;
+    const float m = 0.5f * std::max(px + py, 0.f);
+    const float d2 = std::min(sdf_dot2(px, py - 1.f), sdf_dot2(px - m, py - m));
+    return std::sqrt(d2) * (px - py >= 0.f ? 1.f : -1.f);
+}
+
+float sdf_star5(float x, float y, float r, float rf)
+{
+    const float k1x = 0.809016994375f, k1y = -0.587785252292f;
+    const float k2x = -k1x, k2y = k1y;
+    float px = std::fabs(x), py = y;
+    const float d1 = 2.f * std::max(k1x * px + k1y * py, 0.f);
+    px -= d1 * k1x, py -= d1 * k1y;
+    const float d2 = 2.f * std::max(k2x * px + k2y * py, 0.f);
+    px -= d2 * k2x, py -= d2 * k2y;
+    px = std::fabs(px), py -= r;
+    const float bax = rf * (-k1y), bay = rf * k1x - 1.f;
+    const float h = std::max(0.f, std::min(r, (px * bax + py * bay) / sdf_dot2(bax, bay)));
+    return std::hypot(px - bax * h, py - bay * h) * (px * bay - py * bax >= 0.f ? -1.f : 1.f);
+}
+
+Texture *make_icon_texture(Icon kind)
+{
+    constexpr int N = 96;
+    constexpr float aa = 1.5f / (float)N;
+    std::vector<uint32_t> px(N * N);
+    for (int y = 0; y < N; y++) {
+        const float v = ((float)y + 0.5f) / (float)N;
+        for (int x = 0; x < N; x++) {
+            const float u = ((float)x + 0.5f) / (float)N;
+            float d = 1.f;
+            switch (kind) {
+            case Icon::Play:
+                d = sdf_tri(u, v, 0.24f, 0.16f, 0.24f, 0.84f, 0.86f, 0.50f) - 0.05f;
+                break;
+            case Icon::Next:
+                d = std::min(sdf_tri(u, v, 0.13f, 0.21f, 0.13f, 0.79f, 0.60f, 0.50f) - 0.04f,
+                             sdf_rbox(u, v, 0.80f, 0.50f, 0.075f, 0.33f, 0.03f));
+                break;
+            case Icon::Speed:
+                d = std::min({sdf_seg(u, v, 0.18f, 0.23f, 0.46f, 0.50f),
+                              sdf_seg(u, v, 0.46f, 0.50f, 0.18f, 0.77f),
+                              sdf_seg(u, v, 0.52f, 0.23f, 0.80f, 0.50f),
+                              sdf_seg(u, v, 0.80f, 0.50f, 0.52f, 0.77f)}) -
+                    0.065f;
+                break;
+            case Icon::PrevChannel:
+                d = std::min({sdf_seg(u, v, 0.48f, 0.23f, 0.20f, 0.50f),
+                              sdf_seg(u, v, 0.20f, 0.50f, 0.48f, 0.77f),
+                              sdf_seg(u, v, 0.82f, 0.23f, 0.54f, 0.50f),
+                              sdf_seg(u, v, 0.54f, 0.50f, 0.82f, 0.77f)}) -
+                    0.065f;
+                break;
+            case Icon::Heart:
+                d = sdf_heart((u - 0.5f) * 1.44f, (0.91f - v) * 1.44f);
+                break;
+            case Icon::Check:
+                d = std::min(sdf_seg(u, v, 0.18f, 0.52f, 0.40f, 0.74f),
+                             sdf_seg(u, v, 0.40f, 0.74f, 0.82f, 0.27f)) -
+                    0.075f;
+                break;
+            case Icon::ChevronDown:
+                d = std::min(sdf_seg(u, v, 0.22f, 0.36f, 0.50f, 0.65f),
+                             sdf_seg(u, v, 0.50f, 0.65f, 0.78f, 0.36f)) -
+                    0.07f;
+                break;
+            case Icon::Star:
+                d = sdf_star5(u - 0.5f, 0.54f - v, 0.42f, 0.45f) - 0.02f;
+                break;
+            }
+            const float a = std::max(0.f, std::min(1.f, 0.5f - d / aa));
+            const uint32_t v8 = (uint32_t)(a * 255.f + 0.5f);
+            px[y * N + x] = v8 | (v8 << 8) | (v8 << 16) | (v8 << 24);
+        }
+    }
+    return texture_from_pixels(px.data(), N, N, N);
+}
+
+} // namespace
+
+void icon(const Rect &r, Icon kind, uint32_t color)
+{
+    static Texture *s_icons[8] = {};
+    const size_t idx = (size_t)kind;
+    if (idx >= 8 || r.w <= 0 || r.h <= 0)
+        return;
+    if (!s_icons[idx])
+        s_icons[idx] = make_icon_texture(kind);
+    if (!s_icons[idx])
+        return;
+    const uint32_t c = premul(color);
+    quad(r, s_icons[idx], 0, 0, 1, 1, c, c, c, c, 0);
 }
 
 size_t text_cache_size() { return s_text.size(); }

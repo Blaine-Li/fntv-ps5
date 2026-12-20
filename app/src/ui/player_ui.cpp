@@ -71,11 +71,8 @@ std::string language_name(const std::string &code)
 
 void play_glyph(float x, float cy, float size, uint32_t c)
 {
-    const int n = (int)(size / 1.5f);
-    for (int i = 0; i < n; i++) {
-        const float h = size * 1.15f * (1.f - (float)i / n);
-        gfx::fill({x + i * 1.5f, cy - h / 2, 1.6f, h}, c);
-    }
+    const float s = size * 1.25f;
+    gfx::icon({x - size * 0.1f, cy - s * 0.5f, s, s}, gfx::Icon::Play, c);
 }
 
 void pause_glyph(float cx, float cy, float size, uint32_t c)
@@ -1376,11 +1373,7 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
             gfx::fill({ix + 1, cy - 6, 28, 17}, fg, 3);
             break;
         case Button::Speed:      /* two chevrons: forward, faster */
-            for (int k2 = 0; k2 < 2; k2++)
-                for (int s2 = 0; s2 < 9; s2++) {
-                    const float yy = s2 < 5 ? (float)s2 : (float)(8 - s2);
-                    gfx::fill({ix + 4 + k2 * 11 + yy * 1.8f, cy - 9 + s2 * 2.2f, 3, 3}, fg, 1.5f);
-                }
+            gfx::icon({ix + 1, cy - 14, 28, 28}, gfx::Icon::Speed, fg);
             break;
         case Button::Chapters:   /* a list: three bars with dots */
             for (int k = -1; k <= 1; k++) {
@@ -1395,8 +1388,7 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
             gfx::fill({ix + 6, cy + 1, 12, 2.5f}, alpha(0xff141418u, a), 1);
             break;
         case Button::Next:
-            play_glyph(ix + 2, cy, 18, fg);
-            gfx::fill({ix + 22, cy - 10, 4, 20}, fg, 1);
+            gfx::icon({ix + 1, cy - 14, 28, 28}, gfx::Icon::Next, fg);
             break;
         case Button::Channels:   /* a screen with its stand */
             gfx::fill({ix, cy - 11, 30, 19}, fg, 4);
@@ -1404,11 +1396,7 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
             gfx::fill({ix + 10, cy + 10, 10, 3}, fg, 1.5f);
             break;
         case Button::PrevChannel:   /* two chevrons back (the speed button's, turned round) */
-            for (int k2 = 0; k2 < 2; k2++)
-                for (int s2 = 0; s2 < 9; s2++) {
-                    const float yy = s2 < 5 ? (float)s2 : (float)(8 - s2);
-                    gfx::fill({ix + 22 - k2 * 11 - yy * 1.8f, cy - 9 + s2 * 2.2f, 3, 3}, fg, 1.5f);
-                }
+            gfx::icon({ix + 1, cy - 14, 28, 28}, gfx::Icon::PrevChannel, fg);
             break;
         }
         gfx::text(ix + 28 + 12, cy + 8, label, ls, fg);

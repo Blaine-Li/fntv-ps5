@@ -736,9 +736,10 @@ void Detail::draw_top(float y0, float dt)
     };
     if (it.community_rating > 0 && settings::get().local.show_ratings) {
         char r[16];
-        std::snprintf(r, sizeof r, "\xE2\x98\x85 %.1f", it.community_rating);
+        std::snprintf(r, sizeof r, "%.1f", it.community_rating);
         sep();
-        x += gfx::text(x, my, r, meta, 0xfff5c518u);
+        gfx::icon({x, my - 21, 24, 24}, gfx::Icon::Star, 0xfff5c518u);
+        x += 30 + gfx::text(x + 30, my, r, meta, 0xfff5c518u);
     }
     if (it.year) {
         sep();
@@ -847,8 +848,7 @@ void Detail::draw_top(float y0, float dt)
         const uint32_t fg = kText;
         const float cy = r.y + r.h / 2;
         if (bs[i] == PlayButton) {
-            for (int s = 0; s < 14; s++)   /* play glyph */
-                gfx::fill({r.x + 40 * k + s * 1.5f, cy - (14 - s), 1.5f, (14 - s) * 2.f}, fg);
+            gfx::icon({r.x + 38 * k, cy - 15, 30, 30}, gfx::Icon::Play, fg);
             float tx = r.x + (40 + 30 + 14) * k;
             tx += gfx::text(tx, cy + 9, label, st, fg);
             if (pct >= 0) {
@@ -859,12 +859,7 @@ void Detail::draw_top(float y0, float dt)
                     gfx::text(tx + 104, cy + 8, sub, {gfx::Medium, 24}, alpha(fg, 0.75f));
             }
         } else if (bs[i] == VersionsButton) {
-            /* Sleek down chevron matching the Play/Heart icon style. */
-            const float ax = r.x + r.w / 2, ay = cy - 4;
-            for (int s = 0; s < 10; s++) {
-                gfx::fill({ax - 10 + s * 1.0f, ay + s * 1.0f, 3.2f, 3.2f}, fg, 1.f);
-                gfx::fill({ax + 7 - s * 1.0f, ay + s * 1.0f, 3.2f, 3.2f}, fg, 1.f);
-            }
+            gfx::icon({r.x + r.w / 2 - 14, cy - 14, 28, 28}, gfx::Icon::ChevronDown, fg);
         } else if (bs[i] == RestartButton) {
             gfx::text(r.x + r.w / 2, cy + 9, T("Fra start"), st, fg, 1);
         } else if (bs[i] == ShuffleButton) {
@@ -872,24 +867,15 @@ void Detail::draw_top(float y0, float dt)
         } else if (bs[i] == TrailerButton) {
             gfx::text(r.x + r.w / 2, cy + 9, "Trailer", st, fg, 1);
         } else if (bs[i] == WatchedButton) {
-            /* A check from small squares along its two strokes. */
             const bool seen = m_view.item.played;
             const uint32_t cc = seen ? 0xff30d158u : alpha(fg, 0.85f);
-            const float gx = r.x + 30 * k, gy = cy + 2;
-            for (int s = 0; s < 6; s++)
-                gfx::fill({gx + s * 1.6f, gy - 4 + s * 1.6f, 3.2f, 3.2f}, cc, 1.f);
-            for (int s = 0; s < 11; s++)
-                gfx::fill({gx + 8 + s * 1.6f, gy + 4 - s * 1.8f, 3.2f, 3.2f}, cc, 1.f);
+            const float gx = r.x + 28 * k;
+            gfx::icon({gx, cy - 14, 28, 28}, gfx::Icon::Check, cc);
             gfx::text(r.x + 30 * k + 34, cy + 9, seen ? T("Sett") : T("Merk som sett"), st, fg);
         } else {
-            /* A heart from two discs and a stack of shrinking bars (no glyph needed). */
             const bool fav = m_view.item.favorite;
             const uint32_t hc = fav ? 0xffff5a7au : alpha(fg, 0.85f);
-            const float hx = r.x + r.w / 2, hy = cy - 4;
-            gfx::fill({hx - 13, hy - 9, 15, 15}, hc, 7.5f);
-            gfx::fill({hx - 2, hy - 9, 15, 15}, hc, 7.5f);
-            for (int s = 0; s < 12; s++)
-                gfx::fill({hx - 13 + s * 1.1f, hy + s * 1.15f, 26 - s * 2.2f, 1.6f}, hc);
+            gfx::icon({r.x + r.w / 2 - 15, cy - 15, 30, 30}, gfx::Icon::Heart, hc);
         }
         bx += w + 20;
     }

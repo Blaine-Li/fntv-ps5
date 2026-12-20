@@ -95,6 +95,10 @@ void rim(const Rect &r, float radius, float opacity = 1.f);
 /* Part of a texture (u, v in 0..1), e.g. one thumbnail of a sheet. */
 void image_uv(const Rect &r, const Texture *t, float u0, float v0, float u1, float v1, float opacity = 1,
               float radius = 0);
+/* Crisp SDF anti-aliased vector icons, rasterised once and cached on the GPU. */
+enum class Icon { Play, Next, Speed, PrevChannel, Heart, Check, ChevronDown, Star };
+void icon(const Rect &r, Icon kind, uint32_t color);
+
 /* A soft drop shadow for a rounded box at r. */
 void shadow(const Rect &r, float radius, float blur, float opacity, float dy = 0);
 
