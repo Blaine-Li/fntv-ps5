@@ -72,9 +72,10 @@ void Drop::to(const gfx::Rect &abs, int key, float ox, float oy)
     if (!m_shown || !m_placed) {   /* appearing: in place, popping in */
         m_x = r.x, m_y = r.y, m_w = r.w, m_h = r.h;
         m_vx = m_vy = m_vw = m_vh = 0;
-        m_pop = -0.35f, m_vpop = 0;
+        m_pop = m_damp >= 30.f ? 0.f : -0.35f;
+        m_vpop = 0;
         m_placed = true;
-    } else if (key != m_key) {
+    } else if (key != m_key && m_damp < 30.f) {
         m_vpop += 2.2f;   /* a nudge: it swells as it leaves */
     }
     m_key = key;
@@ -88,6 +89,7 @@ void Drop::draw(float dt, float a, bool *animating, float radius)
         m_placed = false;
         return;
     }
+    const bool calm = m_damp >= 30.f;
     for (float left = std::min(dt, 0.05f); left > 0; left -= 1.f / 240) {   /* small steps: stable */
         const float h = std::min(left, 1.f / 240);
         const float damp = m_damp;
@@ -99,7 +101,7 @@ void Drop::draw(float dt, float a, bool *animating, float radius)
         spring(m_vy, m_y, m_target.y);
         spring(m_vw, m_w, m_target.w);
         spring(m_vh, m_h, m_target.h);
-        m_vpop += (300.f * -m_pop - 14.f * m_vpop) * h;
+        m_vpop += (300.f * -m_pop - (calm ? 35.f : 14.f) * m_vpop) * h;
         m_pop += m_vpop * h;
     }
     const bool moving = std::fabs(m_target.x - m_x) + std::fabs(m_target.y - m_y) + std::fabs(m_target.w - m_w) +
@@ -115,8 +117,9 @@ void Drop::draw(float dt, float a, bool *animating, float radius)
     }
     /* Stretch along the way it moves, thin across it; swell with the pop. */
     /* In pixels, not in proportion: a wide row must not swell by a hundred pixels
-     * (it read as a sideways bounce on vertical moves). */
-    const float sx = std::min(1.f, std::fabs(m_vx) / 1600.f), sy = std::min(1.f, std::fabs(m_vy) / 1600.f);
+     * (it read as a sideways bounce on vertical moves). Calm drops skip the rubber stretch. */
+    const float sx = calm ? 0.f : std::min(1.f, std::fabs(m_vx) / 1600.f);
+    const float sy = calm ? 0.f : std::min(1.f, std::fabs(m_vy) / 1600.f);
     const float w = m_w + 10.f * m_pop + 40.f * sx - 6.f * sy;
     const float hh = m_h + 6.f * m_pop + 24.f * sy - std::min(10.f, m_h * 0.14f) * sx;
     const float grow = 1.f + 6.f * m_pop / std::max(1.f, m_h);

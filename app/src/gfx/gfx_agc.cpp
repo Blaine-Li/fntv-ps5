@@ -1012,6 +1012,16 @@ bool set_glass_light(float x, float y)
     return moved;
 }
 
+/* liquid_glass.pipe flips its inward SDF normal across the 45-degree corner
+ * diagonal (q.x == q.y). On small panes (0.22 * half <= radius) the rim band
+ * fades out before reaching that diagonal; on tall cards and sheets it reaches
+ * past the corner arc and draws a sharp triangular seam. */
+static bool glass_tall_rim(const Rect &r, float radius)
+{
+    const float half = std::max(1.f, std::min(r.w, r.h) * 0.5f);
+    return 0.22f * half > radius * 0.9f;
+}
+
 static bool glass_pass(const Texture &src, const Rect &r, float radius, float opacity, float lift)
 {
     SceAgcCommandBuffer *cb = evo_agc_runtime_get_current_cb();
@@ -1037,11 +1047,12 @@ static bool glass_pass(const Texture &src, const Rect &r, float radius, float op
      * edge. Capped to what a 32 px half-height pane bends. */
     const float half = std::max(1.f, std::min(r.w, r.h) / 2);
     const float bend = std::min(1.f, 32.f / half);
+    const bool tall = glass_tall_rim(r, radius);
     const float k[24] = {
         r.x * s + s_ox, r.y * s + s_oy, (r.x + r.w) * s + s_ox, (r.y + r.h) * s + s_oy,   /* uRect */
         radius * s, std::min(30.f, std::min(r.w, r.h) * 0.3f) * s,      /* uShape: radius, bevel */
         1.f / (float)src.w, 1.f / (float)src.h,
-        s_light_x, s_light_y, 1.f, (1.f - 0.55f * lift) * bend,          /* uLight: dir, rim, refraction */
+        s_light_x, s_light_y, tall ? 0.f : 1.f, tall ? 0.f : (1.f - 0.55f * lift) * bend,   /* uLight: dir, rim, refraction */
         1.3f, 1.05f, 0.07f, opacity,                                     /* uTone: saturation, brightness, tint */
         0.92f, 0.94f, 1.f, 0.05f,                                        /* uTint: a milky white, sheen */
         lift, 0.28f * (1.f - lift), 0.f, 0.10f * (1.f - lift),           /* uMore: lift, legibility, magnify, dispersion */
@@ -1241,6 +1252,11 @@ int backdrop_blur(const Rect &r, float radius, float sigma, float opacity, float
     }
 #endif
     restore_scissor();
+    if (result == 2 && radius > 0.f && glass_tall_rim(r, radius)) {
+        /* Draw the smooth 9-slice lit rim because glass_pass skipped its
+         * normal-dependent rim/refraction on tall panes (see glass_tall_rim). */
+        rim(r, radius, 0.85f * opacity);
+    }
     if (result == 1) {
         /* The blurred backdrop into the panel's rounded shape, as through a lens: a
          * little magnified inside, and along the straight edges what lies just outside

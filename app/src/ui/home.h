@@ -81,7 +81,7 @@ public:
     {
         if (m_discover)   /* no hero: the bar shows over the first row, fading as the rows move up */
             return std::max(0.f, std::min(1.f, 1.f - m_rows_y.value));
-        return m_hero_mode.value * (1.f - m_menu.visibility());
+        return 1.f - m_menu.visibility();
     }
     bool focused_card(Card *c) const override
     {
