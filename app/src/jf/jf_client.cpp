@@ -394,6 +394,7 @@ Features Client::features() const
         f.version_items = false;
     } else if (fnos_) {
         f.quick_connect = false;
+        f.version_items = false;
     }
     return f;
 }
@@ -714,6 +715,99 @@ bool Client::set_prefs(const UserPrefs &p)
     return ok;
 }
 
+namespace {
+
+/* fnOS reports Movie/Episode RunTimeTicks in minutes * 1e7 on list and detail
+ * routes (PlaybackInfo uses real seconds * 1e7). */
+void fix_fnos_runtime(Item &it)
+{
+    if (it.runtime_ticks > 0 && it.runtime_ticks < 600 * kTicksPerSecond &&
+        (it.runtime_ticks % kTicksPerSecond) == 0 &&
+        (it.type == "Movie" || it.type == "Episode" || it.type == "Video"))
+        it.runtime_ticks *= 60;
+}
+
+std::string fnos_movie_key(const cJSON *o, const Item &it)
+{
+    if (it.type != "Movie")
+        return std::string();
+    if (!it.tmdb_id.empty())
+        return "M:tmdb:" + it.tmdb_id;
+    const std::string imdb = str_of(cJSON_GetObjectItemCaseSensitive(o, "ProviderIds"), "Imdb");
+    if (!imdb.empty())
+        return "M:imdb:" + imdb;
+    if (!it.primary_tag.empty())
+        return "M:img:" + it.primary_tag;
+    if (!it.name.empty())
+        return "M:name:" + it.name + ":" + std::to_string(it.year);
+    return std::string();
+}
+
+std::string fnos_basename_no_ext(const std::string &path)
+{
+    const size_t slash = path.find_last_of("/\\");
+    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    const size_t dot = name.rfind('.');
+    if (dot != std::string::npos && dot > 0 && name.size() - dot <= 5)
+        name.erase(dot);
+    return name;
+}
+
+std::string fnos_range_of(const cJSON *s)
+{
+    std::string range = str_of(s, "VideoRange");
+    if (range.rfind("HDR", 0) == 0)
+        return range;
+    const std::string rt = str_of(s, "VideoRangeType");
+    if (rt.rfind("HDR", 0) == 0)
+        return rt;
+    if (rt.find("DolbyVision") != std::string::npos || rt.find("DOVI") != std::string::npos)
+        return "HDR";
+    if (rt == "HLG")
+        return "HLG";
+    return range;
+}
+
+std::string fnos_item_from_prefer(const std::string &prefer)
+{
+    if (prefer.rfind("fnos:", 0) != 0)
+        return std::string();
+    const size_t colon = prefer.find(':', 5);
+    return colon == std::string::npos ? std::string() : prefer.substr(5, colon - 5);
+}
+
+} // namespace
+
+std::vector<std::string> Client::fnos_group_for(const std::string &id) const
+{
+    std::lock_guard<std::mutex> g(fnos_lock_);
+    auto f = fnos_groups_.find(id);
+    if (f != fnos_groups_.end() && !f->second.empty())
+        return f->second;
+    return {id};
+}
+
+void Client::fnos_record_group(const std::vector<std::string> &ids)
+{
+    if (ids.size() < 2)
+        return;
+    std::lock_guard<std::mutex> g(fnos_lock_);
+    std::vector<std::string> merged;
+    auto add_unique = [&](const std::string &x) {
+        if (!x.empty() && std::find(merged.begin(), merged.end(), x) == merged.end())
+            merged.push_back(x);
+    };
+    for (const std::string &x : ids) {
+        auto f = fnos_groups_.find(x);
+        if (f != fnos_groups_.end())
+            for (const std::string &y : f->second)
+                add_unique(y);
+        add_unique(x);
+    }
+    for (const std::string &x : merged)
+        fnos_groups_[x] = merged;
+}
+
 std::vector<Item> Client::items_of(const std::string &body)
 {
     std::vector<Item> out;
@@ -721,10 +815,39 @@ std::vector<Item> Client::items_of(const std::string &body)
     if (!j)
         return out;
     const cJSON *arr = cJSON_IsArray(j) ? j : cJSON_GetObjectItemCaseSensitive(j, "Items");
+    if (!fnos_) {
+        const cJSON *it;
+        cJSON_ArrayForEach(it, arr)
+            out.push_back(item_of(it));
+        cJSON_Delete(j);
+        return out;
+    }
+    /* fnOS returns duplicate Movie entries for multi-file titles sharing the same
+     * TMDB/IMDb/poster ID. Keep one card per movie and remember every file ID so
+     * Detail and PlaybackInfo offer them as selectable versions. */
+    std::unordered_map<std::string, size_t> seen_key;
+    std::vector<std::vector<std::string>> groups;
     const cJSON *it;
-    cJSON_ArrayForEach(it, arr)
-        out.push_back(item_of(it));
+    cJSON_ArrayForEach(it, arr) {
+        Item parsed = item_of(it);
+        fix_fnos_runtime(parsed);
+        const std::string key = fnos_movie_key(it, parsed);
+        if (!key.empty()) {
+            auto found = seen_key.find(key);
+            if (found != seen_key.end()) {
+                auto &ids = groups[found->second];
+                if (!parsed.id.empty() && std::find(ids.begin(), ids.end(), parsed.id) == ids.end())
+                    ids.push_back(parsed.id);
+                continue;
+            }
+            seen_key[key] = groups.size();
+            groups.push_back({parsed.id});
+        }
+        out.push_back(std::move(parsed));
+    }
     cJSON_Delete(j);
+    for (const auto &ids : groups)
+        fnos_record_group(ids);
     return out;
 }
 
@@ -819,6 +942,17 @@ Page Client::latest_page(const std::string &parent_id, const std::string &collec
 
 std::vector<Item> Client::episodes(const std::string &series_id, const std::string &season_id)
 {
+    if (fnos_ && season_id.empty()) {
+        /* fnOS returns literal JSON "null" for /Shows/{id}/Episodes without seasonId. */
+        std::vector<Item> out;
+        for (const Item &s : seasons(series_id)) {
+            if (s.id.empty())
+                continue;
+            std::vector<Item> se_eps = episodes(series_id, s.id);
+            out.insert(out.end(), std::make_move_iterator(se_eps.begin()), std::make_move_iterator(se_eps.end()));
+        }
+        return out;
+    }
     std::string body;
     std::string path = "/Shows/" + series_id + "/Episodes?userId=" + user_id_ + "&fields=Overview";
     if (!season_id.empty())
@@ -1019,6 +1153,8 @@ bool Client::item(const std::string &id, Item *out, Detail *detail)
     if (!j)
         return false;
     *out = item_of(j);
+    if (fnos_)
+        fix_fnos_runtime(*out);
     if (detail) {
         *detail = Detail();
         const cJSON *p;
@@ -1062,6 +1198,46 @@ bool Client::item(const std::string &id, Item *out, Detail *detail)
             }
     }
     cJSON_Delete(j);
+    if (fnos_ && detail && detail->versions.empty()) {
+        const std::vector<std::string> group = fnos_group_for(id);
+        if (group.size() > 1) {
+            for (const std::string &alt_id : group) {
+                std::string pb_body;
+                if (!get_json("/Items/" + alt_id + "/PlaybackInfo?userId=" + user_id_, &pb_body))
+                    continue;
+                cJSON *pj = cJSON_Parse(pb_body.c_str());
+                const cJSON *ms = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(pj, "MediaSources"), 0);
+                if (ms) {
+                    const std::string ms_id = str_of(ms, "Id");
+                    if (!ms_id.empty()) {
+                        Version v;
+                        v.id = "fnos:" + alt_id + ":" + ms_id;
+                        v.name = fnos_basename_no_ext(str_of(ms, "Path"));
+                        if (v.name.empty())
+                            v.name = str_of(ms, "DisplayTitle");
+                        v.bitrate = i64_of(ms, "Bitrate", 0);
+                        std::string codec, range;
+                        const cJSON *s;
+                        cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(ms, "MediaStreams"))
+                            if (str_of(s, "Type") == "Video") {
+                                v.height = int_of(s, "Height", 0);
+                                codec = str_of(s, "Codec");
+                                range = fnos_range_of(s);
+                                break;
+                            }
+                        v.label = version_label(v.height, codec, range);
+                        detail->versions.push_back(std::move(v));
+                    }
+                }
+                cJSON_Delete(pj);
+            }
+            std::stable_sort(detail->versions.begin(), detail->versions.end(),
+                             [](const Version &a, const Version &b) {
+                                 if (a.height != b.height) return a.height > b.height;
+                                 return a.bitrate > b.bitrate;
+                             });
+        }
+    }
     return true;
 }
 
@@ -1678,18 +1854,114 @@ bool Client::playback_info(const std::string &item_id, int64_t start_ticks, int 
         req += ",\"UserId\":\"" + user_id_ + "\"";
     req += "}";
 
+    if (fnos_) {
+        /* fnOS serves PlaybackInfo on GET (POST falls back to SPA HTML), omits
+         * SupportsDirectPlay on File sources, requires PascalCase MediaSourceId on
+         * /Videos/{id}/stream, and stores multi-file versions as separate item IDs. */
+        std::vector<std::string> group = fnos_group_for(item_id);
+        const std::string pref_item = fnos_item_from_prefer(prefer);
+        if (!pref_item.empty() && std::find(group.begin(), group.end(), pref_item) == group.end())
+            group.push_back(pref_item);
+        const bool multi = group.size() > 1;
+        struct FnosCand {
+            std::string item_id, ms_id, session, container, live_id;
+            bool live = false;
+            Version v;
+        };
+        std::vector<FnosCand> found;
+        for (const std::string &alt_id : group) {
+            std::string pb_body;
+            const std::string path = "/Items/" + alt_id + "/PlaybackInfo?userId=" + user_id_ +
+                                     (!multi && !media_source_id.empty()
+                                          ? "&MediaSourceId=" + url_escape(media_source_id)
+                                          : std::string());
+            if (!get_json(path, &pb_body))
+                continue;
+            cJSON *j = cJSON_Parse(pb_body.c_str());
+            const std::string session = str_of(j, "PlaySessionId");
+            const cJSON *ms;
+            cJSON_ArrayForEach(ms, cJSON_GetObjectItemCaseSensitive(j, "MediaSources")) {
+                const std::string ms_id = str_of(ms, "Id");
+                const std::string transcoding = str_of(ms, "TranscodingUrl");
+                const std::string live_id = str_of(ms, "LiveStreamId");
+                const bool dp = bool_of(ms, "SupportsDirectPlay") ||
+                                (transcoding.empty() && str_of(ms, "Protocol") == "File" && !ms_id.empty());
+                if (!dp)
+                    continue;
+                FnosCand c;
+                c.item_id = alt_id;
+                c.ms_id = ms_id;
+                c.session = session;
+                c.container = str_of(ms, "Container");
+                c.live_id = live_id;
+                c.live = bool_of(ms, "IsInfiniteStream") || !live_id.empty();
+                c.v.id = multi ? ("fnos:" + alt_id + ":" + ms_id) : ms_id;
+                c.v.name = multi ? fnos_basename_no_ext(str_of(ms, "Path")) : str_of(ms, "Name");
+                if (c.v.name.empty())
+                    c.v.name = str_of(ms, "DisplayTitle");
+                c.v.bitrate = i64_of(ms, "Bitrate", 0);
+                c.v.default_audio = int_of(ms, "DefaultAudioStreamIndex", -1);
+                c.v.default_subtitle = int_of(ms, "DefaultSubtitleStreamIndex", -1);
+                c.v.play_method = "DirectPlay";
+                std::string codec, range;
+                const cJSON *s;
+                cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(ms, "MediaStreams")) {
+                    c.v.streams.push_back(stream_of(s, server_));
+                    if (str_of(s, "Type") == "Video" && c.v.height == 0) {
+                        c.v.height = int_of(s, "Height", 0);
+                        codec = str_of(s, "Codec");
+                        range = fnos_range_of(s);
+                    }
+                }
+                c.v.label = version_label(c.v.height, codec, range);
+                c.v.url = server_ + "/Videos/" + alt_id + "/stream?Static=true&MediaSourceId=" + url_escape(ms_id) +
+                          (live_id.empty() ? std::string() : "&LiveStreamId=" + url_escape(live_id)) +
+                          (session.empty() ? std::string() : "&PlaySessionId=" + session) +
+                          "&" + token_param() + "=" + token_;
+                found.push_back(std::move(c));
+            }
+            cJSON_Delete(j);
+        }
+        if (found.empty()) {
+            set_error("PlaybackInfo: fnOS offered no playable File source");
+            return false;
+        }
+        auto matches_pref = [&](const FnosCand &c) {
+            return !prefer.empty() && (c.v.id == prefer || c.ms_id == prefer || c.item_id == prefer);
+        };
+        if (!prefer.empty() && std::none_of(found.begin(), found.end(), matches_pref)) {
+            set_error("PlaybackInfo: the server offers no way to play the chosen version");
+            return false;
+        }
+        std::stable_sort(found.begin(), found.end(), [&](const FnosCand &a, const FnosCand &b) {
+            if (!prefer.empty() && matches_pref(a) != matches_pref(b))
+                return matches_pref(a);
+            if (a.v.height != b.v.height) return a.v.height > b.v.height;
+            return a.v.bitrate > b.v.bitrate;
+        });
+        Playback pb;
+        pb.item_id = found.front().item_id;
+        pb.media_source_id = found.front().ms_id;
+        pb.play_session_id = found.front().session;
+        pb.container = found.front().container;
+        pb.default_audio = found.front().v.default_audio;
+        pb.default_subtitle = found.front().v.default_subtitle;
+        pb.streams = found.front().v.streams;
+        pb.play_method = found.front().v.play_method;
+        pb.url = found.front().v.url;
+        pb.live_stream_id = found.front().live_id;
+        pb.live = found.front().live;
+        for (FnosCand &c : found)
+            pb.versions.push_back(std::move(c.v));
+        *out = std::move(pb);
+        return true;
+    }
+
     std::string body;
-    /* fnOS's Jellyfin-compatible server serves PlaybackInfo on GET (POST falls back
-     * to its SPA HTML), omits SupportsDirectPlay on File sources, and requires
-     * PascalCase MediaSourceId on /Videos/{id}/stream. */
-    const bool ok = fnos_ ? get_json("/Items/" + item_id + "/PlaybackInfo?userId=" + user_id_ +
-                                         (media_source_id.empty() ? std::string()
-                                                                  : "&MediaSourceId=" + url_escape(media_source_id)),
-                                     &body)
-                          : post_json("/Items/" + item_id + "/PlaybackInfo" +
-                                          (emby() ? "?userId=" + user_id_ : std::string()),
-                                      req, &body);
-    if (!ok)
+    /* Jellyfin and Emby: POST PlaybackInfo. */
+    if (!post_json("/Items/" + item_id + "/PlaybackInfo" +
+                       (emby() ? "?userId=" + user_id_ : std::string()),
+                   req, &body))
         return false;
     cJSON *j = cJSON_Parse(body.c_str());
     const std::string session = str_of(j, "PlaySessionId");
@@ -1726,24 +1998,14 @@ bool Client::playback_info(const std::string &item_id, int64_t start_ticks, int 
         }
         const std::string transcoding = str_of(ms, "TranscodingUrl");
         const std::string live_id = str_of(ms, "LiveStreamId");
-        const bool direct_play = bool_of(ms, "SupportsDirectPlay") ||
-                                 (fnos_ && transcoding.empty() && str_of(ms, "Protocol") == "File" && !c.v.id.empty());
-        if (direct_play) {
+        if (bool_of(ms, "SupportsDirectPlay")) {
             c.v.play_method = "DirectPlay";
             /* Jellyfin: ApiKey (10.8 on; the legacy api_key counts only with the server's
              * legacy authorization on, which newer servers have off). Emby: api_key only.
-             * fnOS requires PascalCase MediaSourceId. A live channel's stream is the one
-             * the server opened for it (LiveStreamId). */
-            if (fnos_) {
-                c.v.url = server_ + "/Videos/" + item_id + "/stream?Static=true&MediaSourceId=" + url_escape(c.v.id) +
-                          (live_id.empty() ? std::string() : "&LiveStreamId=" + url_escape(live_id)) +
-                          (session.empty() ? std::string() : "&PlaySessionId=" + session) +
-                          "&" + token_param() + "=" + token_;
-            } else {
-                c.v.url = server_ + "/Videos/" + item_id + "/stream?static=true&mediaSourceId=" + url_escape(c.v.id) +
-                          (live_id.empty() ? std::string() : "&liveStreamId=" + url_escape(live_id)) +
-                          "&playSessionId=" + session + "&" + token_param() + "=" + token_;
-            }
+             * A live channel's stream is the one the server opened for it (LiveStreamId). */
+            c.v.url = server_ + "/Videos/" + item_id + "/stream?static=true&mediaSourceId=" + url_escape(c.v.id) +
+                      (live_id.empty() ? std::string() : "&liveStreamId=" + url_escape(live_id)) +
+                      "&playSessionId=" + session + "&" + token_param() + "=" + token_;
             c.rank = 3;
         } else if (!transcoding.empty()) {
             c.v.play_method = method_of(transcoding, !codec.empty());

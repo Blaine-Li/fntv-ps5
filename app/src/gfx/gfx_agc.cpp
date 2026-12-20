@@ -1529,6 +1529,13 @@ float text(float x, float baseline, const std::string &s, const TextStyle &st_in
 
 size_t text_cache_size() { return s_text.size(); }
 
+void clear_text_cache()
+{
+    for (auto &kv : s_text)
+        texture_release(kv.second.tex);
+    s_text.clear();
+}
+
 void collect()
 {
     /* Text not drawn for ~10 s goes; past 1500 the least recently drawn go too,

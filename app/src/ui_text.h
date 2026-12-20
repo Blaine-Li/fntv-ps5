@@ -29,6 +29,11 @@ typedef enum ui_weight {
 /* Loads the embedded fonts (once). 0 on success. */
 int ui_text_init(void);
 
+/* Selects CJK fallback priority: 0 = Japanese first (default), 1 = Chinese
+ * (DFHEI5-SONY) first, 2 = Korean first. Prevents mixing Japanese/Korean kanji
+ * glyphs with Simplified Chinese glyphs and weights. */
+void ui_text_set_cjk(int pref);
+
 /* Reads one of the console's fonts, given as /preinst/common/font/...: there,
  * else under the app sandbox's own word. A malloc'd copy and its size, or
  * NULL (logged). Subtitles use it too. */

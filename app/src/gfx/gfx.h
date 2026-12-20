@@ -51,6 +51,8 @@ void texture_release(Texture *t);
 int texture_width(const Texture *t);
 /* Text kept as textures (for the periodic health line). */
 size_t text_cache_size();
+/* Drops cached text textures (e.g. after changing CJK font priority). */
+void clear_text_cache();
 int texture_height(const Texture *t);
 
 /* Multiply the opacity of everything that follows (nests). */

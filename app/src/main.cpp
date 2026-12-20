@@ -2768,6 +2768,12 @@ int main()
     accounts::set_ps5_user(s_user);   /* each PS5 user keeps their own Jellyfin account */
     i18n::set_choice(settings::get().local.language);
     {
+        const i18n::Lang l = i18n::lang();
+        ui_text_set_cjk(l == i18n::Lang::ChineseSimplified || l == i18n::Lang::ChineseTraditional ? 1
+                        : l == i18n::Lang::Korean                                                ? 2
+                                                                                                 : 0);
+    }
+    {
         const settings::Local local = settings::get().local;
         evo_agc_vr_set_ambilight(local.vr_ambilight);
         evo_agc_vr_set_dark_mode(local.dark_mode);
@@ -2917,6 +2923,13 @@ int main()
             gate_poll();
         if (lang_gen != i18n::generation()) {   /* Innstillinger -> Språk: rebuild the text that was built */
             lang_gen = i18n::generation();
+            {
+                const i18n::Lang l = i18n::lang();
+                ui_text_set_cjk(l == i18n::Lang::ChineseSimplified || l == i18n::Lang::ChineseTraditional ? 1
+                                : l == i18n::Lang::Korean                                                ? 2
+                                                                                                         : 0);
+                gfx::clear_text_cache();
+            }
             s_movies->set_title(T("Filmer"));
             s_shows->set_title(T("Serier"));
             s_music->set_title(T("Musikk"));

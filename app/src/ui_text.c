@@ -166,18 +166,39 @@ int ui_text_init(void)
     return 0;
 }
 
+/* CJK fallback priority: 0 = JP first, 1 = CN first, 2 = KR first. */
+static int s_cjk_pref = 0;
+
+void ui_text_set_cjk(int pref)
+{
+    if (pref < 0 || pref > 2)
+        pref = 0;
+    __atomic_store_n(&s_cjk_pref, pref, __ATOMIC_RELEASE);
+}
+
 /* Fallback chain for a weight. */
 static int chain(ui_weight w, int *out)
 {
     const int bold = w >= UI_SEMIBOLD;
+    const int cjk = __atomic_load_n(&s_cjk_pref, __ATOMIC_ACQUIRE);
     int n = 0;
     out[n++] = F_INTER_R + (int)w;
     out[n++] = bold ? F_NASKH_B : F_NASKH_R;
     out[n++] = F_EMOJI;
     out[n++] = F_SYMBOLS;
-    out[n++] = bold ? F_SYS_JP_B : F_SYS_JP_R;
-    out[n++] = bold ? F_SYS_KR_B : F_SYS_KR_R;
-    out[n++] = F_SYS_CN;
+    if (cjk == 1) {
+        out[n++] = F_SYS_CN;
+        out[n++] = bold ? F_SYS_JP_B : F_SYS_JP_R;
+        out[n++] = bold ? F_SYS_KR_B : F_SYS_KR_R;
+    } else if (cjk == 2) {
+        out[n++] = bold ? F_SYS_KR_B : F_SYS_KR_R;
+        out[n++] = bold ? F_SYS_JP_B : F_SYS_JP_R;
+        out[n++] = F_SYS_CN;
+    } else {
+        out[n++] = bold ? F_SYS_JP_B : F_SYS_JP_R;
+        out[n++] = bold ? F_SYS_KR_B : F_SYS_KR_R;
+        out[n++] = F_SYS_CN;
+    }
     out[n++] = bold ? F_SYS_TH_B : F_SYS_TH_R;
     return n;
 }

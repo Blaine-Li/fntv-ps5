@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace jf {
@@ -492,6 +493,8 @@ private:
     void emby_thumbnails(const std::string &item_id, Trickplay *tp);
     std::vector<Segment> emby_markers(const std::string &item_id);
     std::string user_item_path(const std::string &id) const;
+    std::vector<std::string> fnos_group_for(const std::string &id) const;
+    void fnos_record_group(const std::vector<std::string> &ids);
 
     Kind kind_ = Kind::Jellyfin;
     std::string server_, device_id_, device_name_;
@@ -505,6 +508,8 @@ private:
     mutable std::mutex error_lock_;
     std::atomic<int> unreachable_{0};   /* see unreachable_streak */
     std::atomic<bool> fnos_{false};     /* fnOS Jellyfin-compatible server (public_info) */
+    mutable std::mutex fnos_lock_;
+    std::unordered_map<std::string, std::vector<std::string>> fnos_groups_;
 };
 
 } // namespace jf
