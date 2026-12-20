@@ -2656,7 +2656,7 @@ bool start_film()
     jf::Client *c = s_client;
     const unsigned session = s_session;
     jelly5::spawn([c, session] {
-        jelly5_wait_reports(4000);   /* the position just reported, before reading it back */
+        jelly5_wait_reports(16000);   /* the position just reported (past HTTP timeout), before reading it back */
         load_home(*c, session, true);
         load_extras(*c, session);   /* what was just watched shapes "Fordi du så" */
     });

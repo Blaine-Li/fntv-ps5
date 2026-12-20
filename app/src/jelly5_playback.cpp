@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,7 +62,12 @@ struct Session {
 };
 Session s_session;
 
-int64_t ticks(double seconds) { return (int64_t)std::llround(seconds * jf::kTicksPerSecond); }
+int64_t ticks(double seconds)
+{
+    if (!std::isfinite(seconds) || seconds <= 0)
+        return 0;
+    return (int64_t)std::llround(seconds * jf::kTicksPerSecond);
+}
 
 /* The server's index of each subtitle file the player was given, in the player's
  * order: request_json lists the real external files (the first version's, which
@@ -73,12 +79,12 @@ std::vector<int> request_subtitle_indices(const jf::Playback &pb)
 {
     std::vector<int> out;
     const jf::Version *first = pb.versions.empty() ? nullptr : &pb.versions.front();
-    const bool first_plays = !first || first->id == pb.media_source_id;
+    const bool first_plays = !first || first->source_id() == pb.media_source_id;
     for (const jf::MediaStream &m : first ? first->streams : pb.streams)
         if (m.type == "Subtitle" && m.is_external && !m.delivery_url.empty())
             out.push_back(first_plays ? m.index : -2);
     for (const jf::Version &v : pb.versions)
-        if (v.id == pb.media_source_id)
+        if (v.source_id() == pb.media_source_id)
             for (const jf::MediaStream &m : v.served_subtitles)
                 out.push_back(m.index);
     return out;
@@ -181,7 +187,8 @@ void *reporter_thread(void *)
             reported_audio = audio;
             reported_subtitle = subtitle;
             last_report = t;
-            s_session.client->report_progress(pb, ticks(pos), paused, audio, subtitle);
+            if (!s_session.client->report_progress(pb, ticks(pos), paused, audio, subtitle))
+                evo_bt("jelly5: progress report failed: %s", s_session.client->last_error().c_str());
         }
     }
     return nullptr;
@@ -987,7 +994,7 @@ void download(const jf::RemoteSubtitle &sub)
                     continue;
                 const std::vector<jf::MediaStream> *streams = &now.streams;   /* the version playing */
                 for (const jf::Version &v : now.versions)
-                    if (v.id == pb.media_source_id)
+                    if (v.source_id() == pb.media_source_id)
                         streams = &v.streams;
                 for (const jf::MediaStream &m : *streams)
                     /* A downloaded subtitle is a file beside the media (IsExternal); a
@@ -1054,10 +1061,14 @@ extern "C" void jelly5_playback_source(int index)
         if (!s_session.active || index < 0 || index >= (int)s_session.pb.versions.size())
             return;
         const jf::Version &v = s_session.pb.versions[index];
-        if (v.id == s_session.pb.media_source_id)
+        const std::string &src_id = v.source_id();
+        if (src_id == s_session.pb.media_source_id &&
+            (v.item_id.empty() || v.item_id == s_session.pb.item_id))
             return;
         left = s_session.pb;
-        s_session.pb.media_source_id = v.id;
+        if (!v.item_id.empty())
+            s_session.pb.item_id = v.item_id;
+        s_session.pb.media_source_id = src_id;
         s_session.pb.play_method = v.play_method;
         s_session.pb.url = v.url;
         s_session.pb.streams = v.streams;   /* its tracks, not the first version's */
@@ -1521,7 +1532,8 @@ static bool play_chain_tracks(jf::Client &client, jf::Item item, std::vector<jf:
         s_session.subtitle_known_for = -1;
         s_session.result.clear();
         s_session.active = true;
-        client.report_start(pb, item.position_ticks);
+        if (!client.report_start(pb, item.position_ticks))
+            evo_bt("jelly5: start report failed: %s", client.last_error().c_str());
         pthread_t reporter;
         const bool reporting = pthread_create(&reporter, nullptr, reporter_thread, nullptr) == 0;
         if (!reporting)
@@ -1551,7 +1563,8 @@ static bool play_chain_tracks(jf::Client &client, jf::Item item, std::vector<jf:
             const int64_t at = ticks(pos);
             s_reports++;
             auto report = [c, stopped, at] {
-                c->report_stopped(stopped, at);   /* (a channel's carries its stream: the server closes it) */
+                if (!c->report_stopped(stopped, at))   /* (a channel's carries its stream: the server closes it) */
+                    evo_bt("jelly5: stop report failed: %s", c->last_error().c_str());
                 c->stop_encoding(stopped);
                 s_reports--;
             };
@@ -1645,6 +1658,7 @@ static bool play_chain_tracks(jf::Client &client, jf::Item item, std::vector<jf:
 
 void jelly5_wait_reports(int max_ms)
 {
-    for (int waited = 0; s_reports > 0 && waited < max_ms; waited += 20)
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
+    while (s_reports > 0 && std::chrono::steady_clock::now() < deadline)
         usleep(20 * 1000);
 }

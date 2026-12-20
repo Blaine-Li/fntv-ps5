@@ -132,6 +132,8 @@ struct Trickplay {
 /* One version of a title (Jellyfin: a media source), as it would play. */
 struct Version {
     std::string id, name;                     /* name: "4K", "1080p" ... (Jellyfin's) */
+    std::string item_id, media_source_id;     /* fnOS multi-file versions: real server IDs behind id */
+    const std::string &source_id() const { return media_source_id.empty() ? id : media_source_id; }
     std::string play_method, url;
     int height = 0;
     int64_t bitrate = 0;
@@ -411,12 +413,12 @@ public:
      * an audio window (/Videos/ActiveEncodings); authorised, never log it. */
     std::string sync_stop_url() const;
 
-    void report_start(const Playback &pb, int64_t position_ticks);
+    bool report_start(const Playback &pb, int64_t position_ticks);
     /* audio_index, subtitle_index: the server's stream indices (as playback_info's;
      * -1 audio and -2 subtitle: not known, not sent; subtitle -1: off). */
-    void report_progress(const Playback &pb, int64_t position_ticks, bool paused, int audio_index = -1,
+    bool report_progress(const Playback &pb, int64_t position_ticks, bool paused, int audio_index = -1,
                          int subtitle_index = -2);
-    void report_stopped(const Playback &pb, int64_t position_ticks);
+    bool report_stopped(const Playback &pb, int64_t position_ticks);
     /* Ends a server transcode (no-op for direct play). */
     void stop_encoding(const Playback &pb);
 

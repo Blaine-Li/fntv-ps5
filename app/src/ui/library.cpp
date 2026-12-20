@@ -246,7 +246,7 @@ bool Library::refresh()
     const Source src = source();
     const std::string fq = filter_query();
     const bool started = jelly5::spawn([d, c, src, s, count, gen, fq] {
-        jelly5_wait_reports(4000);   /* back from playing: the stop report first */
+        jelly5_wait_reports(16000);   /* back from playing: the stop report first (past HTTP timeout) */
         for (int waited = 0; s_writes > 0 && waited < 4000; waited += 20)
             usleep(20 * 1000);
         jf::Page page = src.types == "MusicArtist" ? c->album_artists(src.view, s.by, s.desc, 0, count)

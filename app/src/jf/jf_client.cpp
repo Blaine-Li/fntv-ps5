@@ -1997,6 +1997,8 @@ bool Client::playback_info(const std::string &item_id, int64_t start_ticks, int 
                 c.live_id = live_id;
                 c.live = bool_of(ms, "IsInfiniteStream") || !live_id.empty();
                 c.v.id = multi ? ("fnos:" + alt_id + ":" + ms_id) : ms_id;
+                c.v.item_id = alt_id;
+                c.v.media_source_id = ms_id;
                 c.v.name = multi ? fnos_basename_no_ext(str_of(ms, "Path")) : str_of(ms, "Name");
                 if (c.v.name.empty())
                     c.v.name = str_of(ms, "DisplayTitle");
@@ -2381,21 +2383,21 @@ static std::string report_body(const Playback &pb, int64_t position_ticks, bool 
     return b;
 }
 
-void Client::report_start(const Playback &pb, int64_t position_ticks)
+bool Client::report_start(const Playback &pb, int64_t position_ticks)
 {
-    post_json("/Sessions/Playing", report_body(pb, position_ticks, false, true), nullptr);
+    return post_json("/Sessions/Playing", report_body(pb, position_ticks, false, true), nullptr);
 }
 
-void Client::report_progress(const Playback &pb, int64_t position_ticks, bool paused, int audio_index,
+bool Client::report_progress(const Playback &pb, int64_t position_ticks, bool paused, int audio_index,
                              int subtitle_index)
 {
-    post_json("/Sessions/Playing/Progress",
-              report_body(pb, position_ticks, paused, true, audio_index, subtitle_index), nullptr);
+    return post_json("/Sessions/Playing/Progress",
+                     report_body(pb, position_ticks, paused, true, audio_index, subtitle_index), nullptr);
 }
 
-void Client::report_stopped(const Playback &pb, int64_t position_ticks)
+bool Client::report_stopped(const Playback &pb, int64_t position_ticks)
 {
-    post_json("/Sessions/Playing/Stopped", report_body(pb, position_ticks, false, false), nullptr);
+    return post_json("/Sessions/Playing/Stopped", report_body(pb, position_ticks, false, false), nullptr);
 }
 
 void Client::stop_encoding(const Playback &pb)

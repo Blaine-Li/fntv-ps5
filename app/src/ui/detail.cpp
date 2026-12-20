@@ -294,7 +294,7 @@ void Detail::activate()
         d->seerr_pending = true;
     }
     const bool started = jelly5::spawn([d, c, base, seerr] {
-        jelly5_wait_reports(4000);   /* back from playing: the stop report first */
+        jelly5_wait_reports(16000);   /* back from playing: the stop report first (past HTTP timeout) */
         Content fresh = fetch(*c, base);
         cache_put(cache_key(*c, base.id), fresh);
         const jf::Item item = fresh.item;
