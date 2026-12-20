@@ -46,6 +46,9 @@ int prospero_request_inplace_seek(double target_seconds, int restore_paused);
 /* A seek is queued, running, or only just finished. */
 int evo_demux_seek_busy(void);
 
+/* Clear any pending/recent seek state when playback stops. */
+void evo_demux_reset_seek(void);
+
 /* Re-arm the pre-buffer mid-play (an underrun): decoders and clocks hold until
  * `target_us` of video is queued or `max_ms` passes. */
 void evo_demux_rebuffer(int64_t target_us, int max_ms);

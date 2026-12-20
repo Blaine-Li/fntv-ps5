@@ -2207,6 +2207,7 @@ void evo_vdec_native_close(evo_vdec_native *v)
             } else {
                 note("EVO vdec native: %s restore to boot size FAILED at [%s] rc=0x%08x",
                      v->desc->tag, stage, (unsigned)rc);
+                slot_teardown(slot);
             }
             (void)sceKernelAvailableFlexibleMemorySize(&flex_after);
             note("EVO vdec native: flex after %s returned to boot size = %zuMB",

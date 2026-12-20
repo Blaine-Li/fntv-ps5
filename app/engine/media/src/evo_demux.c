@@ -119,6 +119,17 @@ int evo_demux_seek_busy(void)
            now_ms() - s_seek_done_ms < 1500;
 }
 
+void evo_demux_reset_seek(void)
+{
+    pthread_mutex_lock(&prospero_seek_mutex);
+    prospero_seek_pending = 0;
+    prospero_seek_in_progress = 0;
+    prospero_seek_target_seconds = 0.0;
+    prospero_seek_restore_paused = 0;
+    pthread_mutex_unlock(&prospero_seek_mutex);
+    s_seek_done_ms = 0;
+}
+
 
 int prospero_request_inplace_seek(
     double target_seconds,

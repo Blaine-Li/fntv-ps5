@@ -187,7 +187,9 @@ ok "compiled ${#OBJS[@]} objects"
 "${TCC}" -std=gnu11 -O2 -w "${TFLAGS[@]}" -c "${NATIVE}/stubs/evo_dns.c" -o "${BUILD}/obj/evo_dns.o"
 # Nuvio's copy: 64-byte-aligned small blocks come from slabs (see its header).
 "${TCC}" -std=gnu11 -O2 -w "${TFLAGS[@]}" -c "${APP_ROOT}/runtime/malloc_shim.c" -o "${BUILD}/obj/malloc_shim.o"
-RUNTIME_OBJS=("${BUILD}/obj/malloc_shim.o" "${BUILD}/obj/app_crt.o" "${BUILD}/obj/app_cpp_runtime.o"
+# Give threads created with attr == NULL (FFmpeg workers, etc.) a 1 MiB stack.
+"${TCC}" -std=gnu11 -O2 -w "${TFLAGS[@]}" -c "${APP_ROOT}/runtime/pthread_stack_shim.c" -o "${BUILD}/obj/pthread_stack_shim.o"
+RUNTIME_OBJS=("${BUILD}/obj/malloc_shim.o" "${BUILD}/obj/pthread_stack_shim.o" "${BUILD}/obj/app_crt.o" "${BUILD}/obj/app_cpp_runtime.o"
               "${BUILD}/obj/libc_ext.o" "${BUILD}/obj/evo_dns.o")
 
 # --- PRX import stubs -------------------------------------------------------------
@@ -255,6 +257,7 @@ link_app() {
     # getaddrinfo & co. on the console resolver; libc.a's netdb.o still comes
     # in for gethostbyname/getservbyname, which the WebKit stubs used to cover.
     "${LLD}" -T "${NATIVE}/ps5-pie.ld" --eh-frame-hdr --allow-multiple-definition \
+        --wrap=pthread_create \
         --version-script "${NATIVE}/app-symbols.map" --exclude-libs=ALL --error-limit=0 \
         -L "${BUILD}/obj" -e _start -o "${BUILD}/llvm-pie.elf" \
         "${RUNTIME_OBJS[@]}" "${OBJS[@]}" "$@" "${PRX_STUB_SOS[@]}" \

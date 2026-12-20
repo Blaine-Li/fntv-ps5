@@ -418,6 +418,7 @@ void PlaybackController::stopPlayback() {
 
     packet_queue_clear(&video_packet_queue);
     packet_queue_clear(&audio_packet_queue);
+    evo_demux_reset_seek();
 
     audio_queue_count = 0;
     evo_audio_flush_speed();   /* Jelly5: the stretcher's leftovers too */
@@ -537,6 +538,12 @@ void PlaybackController::stopPlayback() {
     pp_playback_on_file_close(&g_pp_pb);
     /* from EVO Player 9354813; after the close, which unpublishes its planes */
     evo_playback_release_sw_scaler();
+    if (s_demux_exited && s_video_exited && !evo_vdec_native_hung()) {
+        /* Return the packet rings to direct memory so the next title's 4K
+         * hardware decoder resize sees the full contiguous pool. */
+        packet_queue_release_ring(&video_packet_queue);
+        packet_queue_release_ring(&audio_packet_queue);
+    }
     pp_playback_log_stats(&g_pp_pb);
     evo_log_alloc_state("stop");
 }

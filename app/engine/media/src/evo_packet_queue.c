@@ -27,8 +27,25 @@
 #define RING_HDR   64
 #define RING_ALIGN 64
 
+#ifdef EVO_APP_MODULE
+/* Direct-only backing (cached type 11) so packet rings never spill into the
+ * finite flexible pool, and halving can fit alongside a resized 4K decoder. */
+extern int sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end,
+                                         size_t len, size_t align, int type,
+                                         int64_t *phys_out);
+extern int sceKernelMapDirectMemory(void **addr, size_t len, int prot,
+                                    int flags, int64_t phys, size_t align);
+extern int sceKernelReleaseDirectMemory(int64_t phys, size_t len);
+extern int sceKernelMunmap(void *addr, size_t len);
+#define RING_DIRECT_GRAN   0x10000ULL
+#define RING_DIRECT_LIMIT  (16LL * 1024 * 1024 * 1024)
+#define RING_DIRECT_TYPE   11
+#endif
+
 struct PacketRing {
     uint8_t *base;
+    int64_t  phys;          /* EVO_APP_MODULE direct memory offset, else -1 */
+    int      is_direct;     /* 1 = direct memory, 0 = malloc */
     size_t   size;
     size_t   head;          /* next region starts here */
     size_t   tail;          /* oldest live region */
@@ -151,17 +168,41 @@ int packet_queue_use_ring(PacketQueue *q, size_t bytes)
 {
     if (q->ring)
         return 1;
+#ifdef EVO_APP_MODULE
+    bytes &= ~(size_t)(RING_DIRECT_GRAN - 1);
+#else
     bytes &= ~(size_t)(RING_ALIGN - 1);
+#endif
     struct PacketRing *r = (struct PacketRing *)calloc(1, sizeof *r);
     if (!r)
         return 0;
-    /* One allocation, so one mapping; the shim serves it from direct memory.
-     * Halve on refusal rather than go without. */
+    r->phys = -1;
+    /* One contiguous mapping; halve on refusal so a 4K decoder resize still
+     * leaves room, and on PS5 never fall back into flexible memory. */
     for (;;) {
+#ifdef EVO_APP_MODULE
+        int64_t phys = -1;
+        void *p = NULL;
+        if (bytes >= RING_DIRECT_GRAN &&
+            sceKernelAllocateDirectMemory(0, RING_DIRECT_LIMIT, bytes,
+                                          RING_DIRECT_GRAN, RING_DIRECT_TYPE, &phys) == 0) {
+            if (sceKernelMapDirectMemory(&p, bytes, 0x03, 0, phys, RING_DIRECT_GRAN) == 0 && p) {
+                r->base = (uint8_t *)p;
+                r->phys = phys;
+                r->is_direct = 1;
+                break;
+            }
+            sceKernelReleaseDirectMemory(phys, bytes);
+        }
+        if (bytes <= ((size_t)32 << 20))
+            break;
+        bytes = (bytes / 2) & ~(size_t)(RING_DIRECT_GRAN - 1);
+#else
         r->base = (uint8_t *)malloc(bytes);
-        if (r->base || bytes < ((size_t)64 << 20))
+        if (r->base || bytes <= ((size_t)32 << 20))
             break;
         bytes = (bytes / 2) & ~(size_t)(RING_ALIGN - 1);
+#endif
     }
     if (!r->base) {
         free(r);
@@ -173,6 +214,37 @@ int packet_queue_use_ring(PacketQueue *q, size_t bytes)
     q->ring = r;
     pthread_mutex_unlock(&q->mutex);
     return 1;
+}
+
+void packet_queue_release_ring(PacketQueue *q)
+{
+    struct PacketRing *r;
+    if (!q)
+        return;
+    pthread_mutex_lock(&q->mutex);
+    r = q->ring;
+    q->ring = NULL;
+    pthread_mutex_unlock(&q->mutex);
+    if (!r)
+        return;
+    pthread_mutex_lock(&r->mu);
+    const size_t used = r->used;
+    pthread_mutex_unlock(&r->mu);
+    if (used != 0)
+        return;
+    pthread_mutex_destroy(&r->mu);
+#ifdef EVO_APP_MODULE
+    if (r->is_direct) {
+        if (r->base)
+            sceKernelMunmap(r->base, r->size);
+        if (r->phys >= 0)
+            sceKernelReleaseDirectMemory(r->phys, r->size);
+    } else
+#endif
+    {
+        free(r->base);
+    }
+    free(r);
 }
 
 void packet_queue_clear(PacketQueue *q) {

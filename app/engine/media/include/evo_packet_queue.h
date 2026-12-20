@@ -43,9 +43,9 @@ typedef struct {
 } PacketQueue;
 
 /*
- * Give the queue one contiguous store of `bytes` for the packet data it holds.
- * Allocated on the first call and kept for the life of the process (later
- * calls are no-ops); returns 1 if the queue has a ring.
+ * Give the queue one contiguous store of `bytes` for the packet data it holds
+ * (halving on refusal; direct memory only on PS5 so flexible memory keeps its
+ * headroom for decoders and stacks). Returns 1 if the queue has a ring.
  *
  * Without it every queued packet keeps the demuxer's own buffer alive, one
  * mapping per packet above the allocator's slab sizes - thousands of live
@@ -53,6 +53,10 @@ typedef struct {
  * buffer is released as soon as the packet is copied in.
  */
 int packet_queue_use_ring(PacketQueue *q, size_t bytes);
+
+/* Release the queue's ring back to the system after all threads and packets
+ * referencing it are gone (otherwise leaks defensively rather than UAF). */
+void packet_queue_release_ring(PacketQueue *q);
 
 /* Bytes the queue's ring holds; 0 without one. */
 size_t packet_queue_ring_size(PacketQueue *q);
