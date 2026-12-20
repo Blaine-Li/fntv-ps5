@@ -267,6 +267,8 @@ public:
     Kind kind() const { return kind_; }
     void set_kind(Kind k) { kind_ = k; }
     Features features() const;
+    /* Whether /System/Info/Public reported fnOS (uses GET PlaybackInfo and PascalCase MediaSourceId). */
+    bool is_fnos() const { return fnos_; }
     /* The query parameter that carries the token in a URL: ApiKey (Jellyfin) or api_key (Emby). */
     const char *token_param() const { return kind_ == Kind::Emby ? "api_key" : "ApiKey"; }
     const std::string &user_image_tag() const { return user_image_tag_; }
@@ -420,8 +422,11 @@ public:
     /* segment_s > 0: the length of a transcode's HLS segments (else the server's own). */
     static std::string device_profile_json(int64_t max_bitrate = 0, int segment_s = 0);
 
-    /* "Authorization: MediaBrowser ..." with this session's token (also for the websocket). */
+    /* "Authorization: MediaBrowser ..." with this session's token. */
     std::string auth_header() const;
+    /* Both "Authorization:" and legacy "X-Emby-Authorization:" (required by servers
+     * such as fnOS's Jellyfin-compatible API) for HTTP requests and the websocket. */
+    std::vector<std::string> auth_headers() const;
     /* The remote-control websocket: Jellyfin's /socket, Emby's /embywebsocket (which
      * takes the token in the URL too). Carries the token: never logged. */
     std::string socket_url() const;
@@ -499,6 +504,7 @@ private:
     std::string error_;
     mutable std::mutex error_lock_;
     std::atomic<int> unreachable_{0};   /* see unreachable_streak */
+    std::atomic<bool> fnos_{false};     /* fnOS Jellyfin-compatible server (public_info) */
 };
 
 } // namespace jf

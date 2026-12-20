@@ -392,6 +392,8 @@ Features Client::features() const
         f.latin_sort_names = false;
         f.media_segments = false;
         f.version_items = false;
+    } else if (fnos_) {
+        f.quick_connect = false;
     }
     return f;
 }
@@ -457,18 +459,32 @@ void Client::set_session(std::string token, std::string user_id, std::string use
     user_name_ = std::move(user_name);
 }
 
+static std::vector<std::string> with_header(std::vector<std::string> h, const char *extra)
+{
+    h.emplace_back(extra);
+    return h;
+}
+
 std::string Client::auth_header() const
 {
-    std::string h = "Authorization: MediaBrowser Client=\"Jelly5\", Device=\"" + header_safe(device_name_) +
+    std::string v = "MediaBrowser Client=\"Jelly5\", Device=\"" + header_safe(device_name_) +
                     "\", DeviceId=\"" + header_safe(device_id_) + "\", Version=\"" + kVersion + "\"";
     if (!token_.empty())
-        h += ", Token=\"" + token_ + "\"";
-    return h;
+        v += ", Token=\"" + token_ + "\"";
+    return "Authorization: " + v;
+}
+
+std::vector<std::string> Client::auth_headers() const
+{
+    const std::string h = auth_header();
+    /* Strip "Authorization: " to reuse the exact same MediaBrowser credentials. */
+    return {h, "X-Emby-Authorization: " + h.substr(15)};
 }
 
 bool Client::get_json(const std::string &path, std::string *body, int timeout_s)
 {
-    HttpResponse r = tracked_request(unreachable_, "GET", server_ + path, {auth_header(), "Accept: application/json"},
+    HttpResponse r = tracked_request(unreachable_, "GET", server_ + path,
+                                     with_header(auth_headers(), "Accept: application/json"),
                                      "", timeout_s > 0 ? timeout_s : kTimeout);
     if (!r.ok()) {
         set_error("GET " + path + " -> " + std::to_string(r.status) + " " + r.error);
@@ -480,8 +496,9 @@ bool Client::get_json(const std::string &path, std::string *body, int timeout_s)
 
 bool Client::post_json(const std::string &path, const std::string &json, std::string *body)
 {
-    HttpResponse r = tracked_request(unreachable_, "POST", server_ + path, {auth_header(), "Accept: application/json"},
-                                  json.empty() ? "{}" : json, kTimeout);
+    HttpResponse r = tracked_request(unreachable_, "POST", server_ + path,
+                                     with_header(auth_headers(), "Accept: application/json"),
+                                     json.empty() ? "{}" : json, kTimeout);
     if (!r.ok()) {
         set_error("POST " + path + " -> " + std::to_string(r.status) + " " + r.error);
         return false;
@@ -507,6 +524,10 @@ bool Client::public_info(std::string *name, std::string *version, std::string *i
         *id = str_of(j, "Id");
     if (kind)
         *kind = kind_of_info(str_of(j, "ProductName"), str_of(j, "Version"));
+    std::string os = str_of(j, "OperatingSystem");
+    for (char &ch : os)
+        ch = (char)std::tolower((unsigned char)ch);
+    fnos_ = (os == "fnos");
     cJSON_Delete(j);
     return true;
 }
@@ -1077,7 +1098,7 @@ bool Client::set_favorite(const std::string &id, bool favorite)
     HttpResponse r = tracked_request(unreachable_, favorite ? "POST" : "DELETE",
                                   server_ + (emby() ? "/Users/" + user_id_ + "/FavoriteItems/" + id
                                                     : "/UserFavoriteItems/" + id + "?userId=" + user_id_),
-                                  {auth_header()}, "", kTimeout);
+                                  auth_headers(), "", kTimeout);
     return r.ok();
 }
 
@@ -1155,7 +1176,7 @@ bool Client::download_subtitle(const std::string &item_id, const std::string &su
 {
     HttpResponse r = tracked_request(unreachable_, "POST", server_ + "/Items/" + item_id + "/RemoteSearch/Subtitles/" +
                                               url_escape(subtitle_id),
-                                  {auth_header()}, "", 60);
+                                  auth_headers(), "", 60);
     if (!r.ok())
         set_error("subtitle download -> " + std::to_string(r.status) + " " + r.error);
     return r.ok();
@@ -1195,7 +1216,7 @@ std::vector<LyricLine> Client::lyrics(const std::string &item_id)
     if (!features().lyrics)
         return out;
     HttpResponse r = tracked_request(unreachable_, "GET", server_ + "/Audio/" + item_id + "/Lyrics",
-                                  {auth_header(), "Accept: application/json"}, "", kTimeout);
+                                  with_header(auth_headers(), "Accept: application/json"), "", kTimeout);
     if (!r.ok())
         return out;   /* 404: no lyrics, not an error */
     cJSON *j = cJSON_Parse(r.body.c_str());
@@ -1261,7 +1282,7 @@ bool Client::set_played(const std::string &id, bool played)
     HttpResponse r = tracked_request(unreachable_, played ? "POST" : "DELETE",
                                   server_ + (emby() ? "/Users/" + user_id_ + "/PlayedItems/" + id
                                                     : "/UserPlayedItems/" + id + "?userId=" + user_id_),
-                                  {auth_header()}, "", kTimeout);
+                                  auth_headers(), "", kTimeout);
     return r.ok();
 }
 
@@ -1491,7 +1512,7 @@ int Client::container_index(const Version &v, const MediaStream &s)
 
 std::string Client::sync_audio_url(const std::string &item_id, const Version &v, const MediaStream &audio) const
 {
-    if (audio.type != "Audio" || audio.is_external || audio.index < 0)
+    if (fnos_ || audio.type != "Audio" || audio.is_external || audio.index < 0)
         return std::string();
     if (!emby()) {
         /* Jellyfin's /Audio/{id}/stream maps no stream (2026-10-08, 12.2: audioStreamIndex
@@ -1518,7 +1539,7 @@ std::string Client::sync_stop_url() const
 
 std::string Client::subtitle_file_url(const std::string &item_id, const Version &v, const MediaStream &sub) const
 {
-    if (sub.type != "Subtitle" || sub.is_external || !sub.is_text || sub.index < 0)
+    if (fnos_ || sub.type != "Subtitle" || sub.is_external || !sub.is_text || sub.index < 0)
         return std::string();
     return server_ + "/Videos/" + url_escape(item_id) + "/" + url_escape(v.id) + "/Subtitles/" +
            std::to_string(sub.index) + "/Stream.srt?" + token_param() + "=" + token_;
@@ -1658,8 +1679,17 @@ bool Client::playback_info(const std::string &item_id, int64_t start_ticks, int 
     req += "}";
 
     std::string body;
-    if (!post_json("/Items/" + item_id + "/PlaybackInfo" + (emby() ? "?userId=" + user_id_ : std::string()), req,
-                   &body))
+    /* fnOS's Jellyfin-compatible server serves PlaybackInfo on GET (POST falls back
+     * to its SPA HTML), omits SupportsDirectPlay on File sources, and requires
+     * PascalCase MediaSourceId on /Videos/{id}/stream. */
+    const bool ok = fnos_ ? get_json("/Items/" + item_id + "/PlaybackInfo?userId=" + user_id_ +
+                                         (media_source_id.empty() ? std::string()
+                                                                  : "&MediaSourceId=" + url_escape(media_source_id)),
+                                     &body)
+                          : post_json("/Items/" + item_id + "/PlaybackInfo" +
+                                          (emby() ? "?userId=" + user_id_ : std::string()),
+                                      req, &body);
+    if (!ok)
         return false;
     cJSON *j = cJSON_Parse(body.c_str());
     const std::string session = str_of(j, "PlaySessionId");
@@ -1696,14 +1726,24 @@ bool Client::playback_info(const std::string &item_id, int64_t start_ticks, int 
         }
         const std::string transcoding = str_of(ms, "TranscodingUrl");
         const std::string live_id = str_of(ms, "LiveStreamId");
-        if (bool_of(ms, "SupportsDirectPlay")) {
+        const bool direct_play = bool_of(ms, "SupportsDirectPlay") ||
+                                 (fnos_ && transcoding.empty() && str_of(ms, "Protocol") == "File" && !c.v.id.empty());
+        if (direct_play) {
             c.v.play_method = "DirectPlay";
             /* Jellyfin: ApiKey (10.8 on; the legacy api_key counts only with the server's
              * legacy authorization on, which newer servers have off). Emby: api_key only.
-             * A live channel's stream is the one the server opened for it (LiveStreamId). */
-            c.v.url = server_ + "/Videos/" + item_id + "/stream?static=true&mediaSourceId=" + url_escape(c.v.id) +
-                      (live_id.empty() ? std::string() : "&liveStreamId=" + url_escape(live_id)) +
-                      "&playSessionId=" + session + "&" + token_param() + "=" + token_;
+             * fnOS requires PascalCase MediaSourceId. A live channel's stream is the one
+             * the server opened for it (LiveStreamId). */
+            if (fnos_) {
+                c.v.url = server_ + "/Videos/" + item_id + "/stream?Static=true&MediaSourceId=" + url_escape(c.v.id) +
+                          (live_id.empty() ? std::string() : "&LiveStreamId=" + url_escape(live_id)) +
+                          (session.empty() ? std::string() : "&PlaySessionId=" + session) +
+                          "&" + token_param() + "=" + token_;
+            } else {
+                c.v.url = server_ + "/Videos/" + item_id + "/stream?static=true&mediaSourceId=" + url_escape(c.v.id) +
+                          (live_id.empty() ? std::string() : "&liveStreamId=" + url_escape(live_id)) +
+                          "&playSessionId=" + session + "&" + token_param() + "=" + token_;
+            }
             c.rank = 3;
         } else if (!transcoding.empty()) {
             c.v.play_method = method_of(transcoding, !codec.empty());
@@ -1918,7 +1958,7 @@ bool Client::record(const std::string &program_id, bool series)
         return false;
     HttpResponse r = tracked_request(unreachable_, "POST",
                                      server_ + (series ? "/LiveTv/SeriesTimers" : "/LiveTv/Timers"),
-                                     {auth_header(), "Content-Type: application/json"}, defaults, kTimeout);
+                                     with_header(auth_headers(), "Content-Type: application/json"), defaults, kTimeout);
     if (!r.ok())
         set_error(std::string("POST ") + (series ? "SeriesTimers" : "Timers") + " -> " + std::to_string(r.status));
     return r.ok();
@@ -1927,7 +1967,7 @@ bool Client::record(const std::string &program_id, bool series)
 bool Client::cancel_timer(const std::string &timer_id)
 {
     HttpResponse r = tracked_request(unreachable_, "DELETE", server_ + "/LiveTv/Timers/" + url_escape(timer_id),
-                                     {auth_header()}, "", kTimeout);
+                                     auth_headers(), "", kTimeout);
     if (!r.ok())
         set_error("DELETE Timers -> " + std::to_string(r.status));
     return r.ok();
@@ -1937,7 +1977,7 @@ bool Client::cancel_series_timer(const std::string &series_timer_id)
 {
     HttpResponse r = tracked_request(unreachable_, "DELETE",
                                      server_ + "/LiveTv/SeriesTimers/" + url_escape(series_timer_id),
-                                     {auth_header()}, "", kTimeout);
+                                     auth_headers(), "", kTimeout);
     if (!r.ok())
         set_error("DELETE SeriesTimers -> " + std::to_string(r.status));
     return r.ok();
@@ -2002,7 +2042,7 @@ void Client::stop_encoding(const Playback &pb)
     tracked_request(unreachable_, "DELETE",
                  server_ + "/Videos/ActiveEncodings?deviceId=" + url_escape(device_id_) +
                      "&playSessionId=" + pb.play_session_id,
-                 {auth_header()}, "", kTimeout);
+                 auth_headers(), "", kTimeout);
 }
 
 } // namespace jf

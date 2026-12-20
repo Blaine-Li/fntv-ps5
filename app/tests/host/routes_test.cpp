@@ -18,11 +18,27 @@
 namespace jf {
 
 static std::string s_server = "http://srv";
+#ifdef ROUTES_EMBY
+static int s_bad_auth = 0;
+#endif
 
 /* A JSON answer good enough for the parsers: a user, a playable item, else {}. */
-HttpResponse http_request(const std::string &method, const std::string &url, const std::vector<std::string> &,
+HttpResponse http_request(const std::string &method, const std::string &url, const std::vector<std::string> &headers,
                           const std::string &, int)
 {
+#ifdef ROUTES_EMBY
+    std::string auth, emby_auth;
+    for (const std::string &h : headers) {
+        if (h.rfind("Authorization: ", 0) == 0)
+            auth = h.substr(15);
+        else if (h.rfind("X-Emby-Authorization: ", 0) == 0)
+            emby_auth = h.substr(22);
+    }
+    if (auth.rfind("MediaBrowser ", 0) != 0 || emby_auth != auth)
+        s_bad_auth++;
+#else
+    (void)headers;
+#endif
     const std::string path = url.rfind(s_server, 0) == 0 ? url.substr(s_server.size()) : url;
     std::printf("%s %s\n", method.c_str(), path.c_str());
     HttpResponse r;
@@ -114,6 +130,17 @@ int main()
     run(emby);
     emby.logout();   /* (new: into run() once main has it, for Jellyfin's line too) */
     std::printf("SOCKET %s\n", emby.socket_url().substr(jf::s_server.size()).c_str());
+    const auto ah = emby.auth_headers();
+    if (ah.size() != 2 || ah[0] != emby.auth_header() ||
+        ah[1] != "X-Emby-Authorization: " + ah[0].substr(15)) {
+        std::fprintf(stderr, "FAIL: unexpected auth_headers()\n");
+        return 1;
+    }
+    if (jf::s_bad_auth != 0) {
+        std::fprintf(stderr, "FAIL: %d request(s) missing matching Authorization / X-Emby-Authorization\n",
+                     jf::s_bad_auth);
+        return 1;
+    }
 #endif
     return 0;
 }

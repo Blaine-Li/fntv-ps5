@@ -229,6 +229,18 @@ jf::Client *client_for(const accounts::Account &a)
     return c;
 }
 
+void sync_image_auth(const jf::Client *c)
+{
+    if (!c || c->server().empty() || c->token().empty()) {
+        ui_image_set_auth("", "");
+        return;
+    }
+    std::string head;
+    for (const std::string &h : c->auth_headers())
+        head += h + "\r\n";
+    ui_image_set_auth(c->server().c_str(), head.c_str());
+}
+
 void set_phase(Phase p, const std::string &message = std::string())
 {
     std::lock_guard<std::mutex> g(s_state.lock);
@@ -1687,6 +1699,7 @@ void switch_to(const accounts::Account &a)
     const unsigned session = ++s_session;
     jf::Client *c = client_for(a);
     s_client = c;
+    sync_image_auth(s_client);
     s_conn_down = false;   /* (the last account's server, not this one's) */
     s_conn_back_at = -10;
     reset_screens();
@@ -2025,6 +2038,7 @@ void shell_input(uint32_t p, jf::Item *play, bool *chose, bool *from_start, bool
         s_session++;   /* (first: a load still running no longer saves for it) */
         end_account(gone, s_client, in_group);   /* (that client is dropped here: never used again) */
         s_client = new_client(s_client->server());   /* signed out; screens are remade on the next sign-in */
+        sync_image_auth(s_client);
         const bool others = !accounts::load().empty();
         open_gate({others ? Gate::Profiles : Gate::Login, s_client->server(), "", false});
         set_phase(Phase::Gate);
@@ -2761,6 +2775,7 @@ int main()
         evo_agc_runtime_set_120hz(1);
     s_boot_has_account = accounts::last(&s_boot_account);
     s_client = s_boot_client = s_boot_has_account ? client_for(s_boot_account) : new_client(JELLY5_SERVER);
+    sync_image_auth(s_client);
     reset_screens();
 
     pthread_t w;

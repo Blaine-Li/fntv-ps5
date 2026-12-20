@@ -296,6 +296,28 @@ struct Extras {
     int keep_subtitle = -2;   /* -1 off */
 };
 
+static cJSON *auth_headers_json(const jf::Client &c)
+{
+    cJSON *h = cJSON_CreateObject();
+    for (const std::string &line : c.auth_headers()) {
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos)
+            continue;
+        size_t vs = colon + 1;
+        while (vs < line.size() && line[vs] == ' ')
+            vs++;
+        cJSON_AddStringToObject(h, line.substr(0, colon).c_str(), line.substr(vs).c_str());
+    }
+    return h;
+}
+
+static bool same_server_origin(const std::string &url, const std::string &server)
+{
+    const size_t n = server.size();
+    return n > 0 && url.compare(0, n, server) == 0 &&
+           (url.size() == n || url[n] == '/' || url[n] == '?');
+}
+
 /* next_id / prev_id: what Next and Previous play when it is not the list's
  * neighbour (Tilfeldig's run); the player's episode list stays in the series'
  * own order either way. Empty: the list's order, unless `run` (Tilfeldig):
@@ -336,6 +358,7 @@ std::string request_json(jf::Client &c, const jf::Item &it, const jf::Playback &
         cJSON_AddNumberToObject(o, "episode", it.index);
     }
     cJSON_AddStringToObject(o, "url", pb.url.c_str());
+    cJSON_AddItemToObject(o, "headers", auth_headers_json(c));
     cJSON_AddStringToObject(o, "playMethod", pb.play_method.c_str());
     cJSON_AddStringToObject(o, "transcodeReasons", pb.transcode_reasons.c_str());
     cJSON_AddStringToObject(o, "title", (episode ? it.series_name : it.name).c_str());
@@ -401,6 +424,7 @@ std::string request_json(jf::Client &c, const jf::Item &it, const jf::Playback &
                                   : v.play_method == "DirectStream" ? "Direktestr\xC3\xB8m" : "Transkodet av serveren"));
         cJSON_AddStringToObject(src, "addon", "Jellyfin");
         cJSON_AddStringToObject(src, "url", v.url.c_str());
+        cJSON_AddItemToObject(src, "headers", auth_headers_json(c));
         if (v.play_method == "DirectPlay") {
             /* Subtitle auto-sync: each audio track the server gives alone, and each embedded
              * text track as a file, by its place in the file (the player's stream index). */
@@ -428,9 +452,11 @@ std::string request_json(jf::Client &c, const jf::Item &it, const jf::Playback &
      * and so is an embedded one a transcoded version's server serves as a file: that
      * one only with its own version ("source"). */
     cJSON *subs = cJSON_CreateArray();
-    auto add_sub = [subs](const jf::MediaStream &s, const std::string &source) {
+    auto add_sub = [subs, &c](const jf::MediaStream &s, const std::string &source) {
         cJSON *e = cJSON_CreateObject();
         cJSON_AddStringToObject(e, "url", s.delivery_url.c_str());
+        if (same_server_origin(s.delivery_url, c.server()))
+            cJSON_AddItemToObject(e, "headers", auth_headers_json(c));
         cJSON_AddStringToObject(e, "lang", s.language.c_str());
         cJSON_AddStringToObject(e, "label", s.display_title.c_str());
         if (!source.empty())

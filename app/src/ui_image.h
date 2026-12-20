@@ -57,6 +57,10 @@ int ui_image_decode(const uint8_t *data, size_t size, int max_w, int max_h, ui_i
 /* Drops every image (between playbacks). */
 void ui_image_clear(void);
 
+/* Sets HTTP auth headers to attach only to requests matching server_prefix
+ * (e.g. "http://host:8096"). Pass NULL or "" to clear. */
+void ui_image_set_auth(const char *server_prefix, const char *headers);
+
 #ifdef __cplusplus
 }
 #endif

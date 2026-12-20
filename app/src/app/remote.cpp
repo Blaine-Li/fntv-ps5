@@ -119,7 +119,7 @@ void run(jf::Client *client, std::function<bool()> alive, unsigned gen)
     while (current()) {
         jf::WebSocket ws;
         std::string err;
-        if (!ws.open(client->socket_url(), {client->auth_header()}, &err)) {
+        if (!ws.open(client->socket_url(), client->auth_headers(), &err)) {
             evo_bt("remote: socket failed: %s", err.c_str());
             for (int i = 0; i < backoff * 10 && current(); i++)
                 usleep(100 * 1000);

@@ -329,6 +329,29 @@ static pthread_mutex_t s_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static int s_cache_ready;
 static unsigned long long s_cache_bytes;
 
+static pthread_mutex_t s_auth_lock = PTHREAD_MUTEX_INITIALIZER;
+static char s_auth_server[512];
+static char s_auth_headers[2048];
+
+void ui_image_set_auth(const char *server_prefix, const char *headers)
+{
+    pthread_mutex_lock(&s_auth_lock);
+    s_auth_server[0] = '\0';
+    s_auth_headers[0] = '\0';
+    if (server_prefix && server_prefix[0] && headers && headers[0]) {
+        size_t sn = strlen(server_prefix);
+        while (sn > 0 && server_prefix[sn - 1] == '/')
+            sn--;
+        const size_t hn = strlen(headers);
+        if (sn > 0 && sn < sizeof s_auth_server && hn < sizeof s_auth_headers) {
+            memcpy(s_auth_server, server_prefix, sn);
+            s_auth_server[sn] = '\0';
+            memcpy(s_auth_headers, headers, hn + 1);
+        }
+    }
+    pthread_mutex_unlock(&s_auth_lock);
+}
+
 static int cacheable(const char *url)
 {
     /* Jelly5: TMDB's pictures through Seerr's cache too (their paths never change). */
@@ -529,9 +552,22 @@ static uint8_t *fetch_network(const char *url, size_t *len)
     uint8_t *buf = NULL;
     size_t got = 0, cap = 0;
 
+    char auth_headers[sizeof s_auth_headers];
+    auth_headers[0] = '\0';
+    pthread_mutex_lock(&s_auth_lock);
+    if (s_auth_server[0] && s_auth_headers[0]) {
+        const size_t n = strlen(s_auth_server);
+        if (strncmp(url, s_auth_server, n) == 0 &&
+            (url[n] == '/' || url[n] == '?' || url[n] == '\0'))
+            memcpy(auth_headers, s_auth_headers, sizeof auth_headers);
+    }
+    pthread_mutex_unlock(&s_auth_lock);
+
     *len = 0;
     av_dict_set(&opts, "rw_timeout", "10000000", 0);
     av_dict_set(&opts, "user_agent", "Mozilla/5.0 (PlayStation 5) NuvioPS5", 0);
+    if (auth_headers[0])
+        av_dict_set(&opts, "headers", auth_headers, 0);
     if (avio_open2(&io, url, AVIO_FLAG_READ, NULL, &opts) < 0) {
         av_dict_free(&opts);
         return NULL;
