@@ -82,6 +82,8 @@ static int s_loader_busy;     /* the loader is parsing a track outside the lock 
 static int s_last_hint = -1;
 static ui_image s_scratch[2];
 static size_t s_scratch_cap[2];
+static uint32_t *s_pgs_tmp, *s_pgs_mid;
+static size_t s_pgs_tmp_cap, s_pgs_mid_cap;
 
 /* What was last drawn, to tell when a redraw is needed. */
 static struct {
@@ -831,6 +833,12 @@ void nuvio_subs_close(void)
         ui_image_free(&s_scratch[i]);
         s_scratch_cap[i] = 0;
     }
+    free(s_pgs_tmp);
+    s_pgs_tmp = NULL;
+    s_pgs_tmp_cap = 0;
+    free(s_pgs_mid);
+    s_pgs_mid = NULL;
+    s_pgs_mid_cap = 0;
     pthread_mutex_unlock(&s_lock);
 }
 
@@ -1448,6 +1456,200 @@ int nuvio_subs_add_external(const char *url, const char *lang, const char *label
 
 /* ---- rendering ------------------------------------------------------------ */
 
+typedef struct pgs_tap {
+    int i[4];
+    int c0, c1;
+    float w[4];
+} pgs_tap;
+
+static float pgs_catmull_rom(float x)
+{
+    x = fabsf(x);
+    if (x < 1.0f)
+        return 1.5f * x * x * x - 2.5f * x * x + 1.0f;
+    if (x < 2.0f)
+        return -0.5f * x * x * x + 2.5f * x * x - 4.0f * x + 2.0f;
+    return 0.0f;
+}
+
+static void pgs_build_taps(pgs_tap *taps, int src_n, int dst_n)
+{
+    const float inv = (float)src_n / (float)dst_n;
+    for (int i = 0; i < dst_n; i++) {
+        const float u = ((float)i + 0.5f) * inv - 0.5f;
+        const int base = (int)floorf(u);
+        float sum = 0.0f;
+        for (int k = 0; k < 4; k++) {
+            const int raw = base - 1 + k;
+            int idx = raw < 0 ? 0 : (raw >= src_n ? src_n - 1 : raw);
+            const float wt = pgs_catmull_rom(u - (float)raw);
+            taps[i].i[k] = idx;
+            taps[i].w[k] = wt;
+            sum += wt;
+        }
+        const float norm = sum != 0.0f ? 1.0f / sum : 1.0f;
+        for (int k = 0; k < 4; k++)
+            taps[i].w[k] *= norm;
+        taps[i].c0 = base < 0 ? 0 : (base >= src_n ? src_n - 1 : base);
+        taps[i].c1 = base + 1 < 0 ? 0 : (base + 1 >= src_n ? src_n - 1 : base + 1);
+    }
+}
+
+static int pgs_reserve(uint32_t **buf, size_t *cap, size_t bytes)
+{
+    if (bytes <= *cap)
+        return 0;
+    uint32_t *nb = (uint32_t *)realloc(*buf, bytes);
+    if (!nb)
+        return -1;
+    *buf = nb;
+    *cap = bytes;
+    return 0;
+}
+
+static inline uint32_t pgs_pack_clamped(float v[4])
+{
+    int c[4];
+    for (int k = 0; k < 4; k++) {
+        int iv = (int)lrintf(v[k]);
+        c[k] = iv < 0 ? 0 : (iv > 255 ? 255 : iv);
+    }
+    /* Keep valid premultiplied RGBA (r, g, b <= a). */
+    if (c[0] > c[3]) c[0] = c[3];
+    if (c[1] > c[3]) c[1] = c[3];
+    if (c[2] > c[3]) c[2] = c[3];
+    return (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
+}
+
+/* One-time 2x (or general upscale) filter for 1080p Blu-ray PGS bitmaps on 4K
+ * panels: separable Catmull-Rom with local anti-ringing clamp followed by a
+ * clamped 3x3 tent unsharp pass (zero overshoot halos, smooth soft shadows,
+ * noticeably crisper glyph edges than GPU bilinear). Caller frees `out`. */
+static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!src || !src->px || src->w < 2 || src->h < 2 || out_w <= 0 || out_h <= 0)
+        return -1;
+    const size_t tmp_bytes = (size_t)out_w * (size_t)src->h * 4u;
+    const size_t out_bytes = (size_t)out_w * (size_t)out_h * 4u;
+    if (pgs_reserve(&s_pgs_tmp, &s_pgs_tmp_cap, tmp_bytes) != 0 ||
+        pgs_reserve(&s_pgs_mid, &s_pgs_mid_cap, out_bytes) != 0 ||
+        ui_image_alloc(out, out_w, out_h) != 0)
+        return -1;
+    pgs_tap *tx = (pgs_tap *)malloc((size_t)out_w * sizeof *tx);
+    pgs_tap *ty = (pgs_tap *)malloc((size_t)out_h * sizeof *ty);
+    if (!tx || !ty) {
+        free(tx);
+        free(ty);
+        ui_image_free(out);
+        return -1;
+    }
+    pgs_build_taps(tx, src->w, out_w);
+    pgs_build_taps(ty, src->h, out_h);
+
+    /* Horizontal Catmull-Rom + anti-ringing. */
+    for (int y = 0; y < src->h; y++) {
+        const uint32_t *sr = src->px + (size_t)y * (size_t)src->w;
+        uint32_t *dr = s_pgs_tmp + (size_t)y * (size_t)out_w;
+        for (int x = 0; x < out_w; x++) {
+            const pgs_tap *t = &tx[x];
+            const uint32_t p0 = sr[t->c0], p1 = sr[t->c1];
+            float v[4] = {0, 0, 0, 0};
+            for (int k = 0; k < 4; k++) {
+                const uint32_t p = sr[t->i[k]];
+                const float w = t->w[k];
+                v[0] += (float)(p & 0xffu) * w;
+                v[1] += (float)((p >> 8) & 0xffu) * w;
+                v[2] += (float)((p >> 16) & 0xffu) * w;
+                v[3] += (float)(p >> 24) * w;
+            }
+            for (int ch = 0; ch < 4; ch++) {
+                const float a = (float)((p0 >> (ch * 8)) & 0xffu);
+                const float b = (float)((p1 >> (ch * 8)) & 0xffu);
+                const float lo = a < b ? a : b, hi = a > b ? a : b;
+                if (v[ch] < lo) v[ch] = lo;
+                else if (v[ch] > hi) v[ch] = hi;
+            }
+            dr[x] = pgs_pack_clamped(v);
+        }
+    }
+
+    /* Vertical Catmull-Rom + anti-ringing. */
+    for (int y = 0; y < out_h; y++) {
+        const pgs_tap *t = &ty[y];
+        const uint32_t *r0 = s_pgs_tmp + (size_t)t->i[0] * (size_t)out_w;
+        const uint32_t *r1 = s_pgs_tmp + (size_t)t->i[1] * (size_t)out_w;
+        const uint32_t *r2 = s_pgs_tmp + (size_t)t->i[2] * (size_t)out_w;
+        const uint32_t *r3 = s_pgs_tmp + (size_t)t->i[3] * (size_t)out_w;
+        const uint32_t *c0 = s_pgs_tmp + (size_t)t->c0 * (size_t)out_w;
+        const uint32_t *c1 = s_pgs_tmp + (size_t)t->c1 * (size_t)out_w;
+        uint32_t *dr = s_pgs_mid + (size_t)y * (size_t)out_w;
+        for (int x = 0; x < out_w; x++) {
+            const uint32_t q0 = r0[x], q1 = r1[x], q2 = r2[x], q3 = r3[x];
+            const uint32_t p0 = c0[x], p1 = c1[x];
+            float v[4];
+            for (int ch = 0; ch < 4; ch++) {
+                const int sh = ch * 8;
+                float val = (float)((q0 >> sh) & 0xffu) * t->w[0] +
+                            (float)((q1 >> sh) & 0xffu) * t->w[1] +
+                            (float)((q2 >> sh) & 0xffu) * t->w[2] +
+                            (float)((q3 >> sh) & 0xffu) * t->w[3];
+                const float a = (float)((p0 >> sh) & 0xffu);
+                const float b = (float)((p1 >> sh) & 0xffu);
+                const float lo = a < b ? a : b, hi = a > b ? a : b;
+                if (val < lo) val = lo;
+                else if (val > hi) val = hi;
+                v[ch] = val;
+            }
+            dr[x] = pgs_pack_clamped(v);
+        }
+    }
+
+    free(tx);
+    free(ty);
+
+    /* Clamped 3x3 tent unsharp pass (k = 0.85): tightens 1080p->4K ramps with
+     * zero ringing halos because output is bounded by the local 3x3 [min, max]. */
+    static const float kSharp = 0.85f;
+    for (int y = 0; y < out_h; y++) {
+        const uint32_t *ra = s_pgs_mid + (size_t)(y > 0 ? y - 1 : 0) * (size_t)out_w;
+        const uint32_t *rb = s_pgs_mid + (size_t)y * (size_t)out_w;
+        const uint32_t *rc = s_pgs_mid + (size_t)(y + 1 < out_h ? y + 1 : out_h - 1) * (size_t)out_w;
+        uint32_t *dr = out->px + (size_t)y * (size_t)out_w;
+        for (int x = 0; x < out_w; x++) {
+            const int xl = x > 0 ? x - 1 : 0;
+            const int xr = x + 1 < out_w ? x + 1 : out_w - 1;
+            const uint32_t s[9] = {ra[xl], ra[x], ra[xr], rb[xl], rb[x], rb[xr], rc[xl], rc[x], rc[xr]};
+            const uint32_t center = s[4];
+            float v[4];
+            for (int ch = 0; ch < 4; ch++) {
+                const int sh = ch * 8;
+                const uint32_t cval = (center >> sh) & 0xffu;
+                uint32_t mn = cval, mx = cval;
+                uint32_t acc = 0;
+                static const uint32_t wt[9] = {1, 2, 1, 2, 4, 2, 1, 2, 1};
+                for (int n = 0; n < 9; n++) {
+                    const uint32_t p = (s[n] >> sh) & 0xffu;
+                    acc += wt[n] * p;
+                    if (p < mn) mn = p;
+                    if (p > mx) mx = p;
+                }
+                if (mn == mx) {
+                    v[ch] = (float)cval;
+                } else {
+                    const float blur = (float)acc * (1.0f / 16.0f);
+                    float val = (float)cval + kSharp * ((float)cval - blur);
+                    if (val < (float)mn) val = (float)mn;
+                    else if (val > (float)mx) val = (float)mx;
+                    v[ch] = val;
+                }
+            }
+            dr[x] = pgs_pack_clamped(v);
+        }
+    }
+    return 0;
+}
+
 static int ensure_scratch(int idx, int w, int h)
 {
     if (w <= 0 || h <= 0)
@@ -1694,25 +1896,62 @@ int nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect v, float lift,
                                                   : (nuvio_sub_sprite *)malloc((size_t)e->n * sizeof *sp);
                 if (sp) {
                     const int px_changed = ev_start != s_last.bmp_start ? 1 : 0;
+                    ui_image stack_up[16];
+                    ui_image *up = e->n <= 16 ? stack_up : (ui_image *)calloc((size_t)e->n, sizeof *up);
+                    if (up && e->n <= 16)
+                        memset(up, 0, (size_t)e->n * sizeof *up);
                     for (int k = 0; k < e->n; k++) {
                         const bmp_rect *r = &e->r[k];
                         const float dx = dst.x + r->x * kx;
                         const float ry = dst.y + r->y * ky + dy;
                         const float dw = r->img.w * kx;
                         const float dh = r->img.h * ky;
-                        sp[k].px = r->img.px;
-                        sp[k].w = r->img.w;
-                        sp[k].h = r->img.h;
-                        sp[k].dst_x = dx;
-                        sp[k].dst_y = ry;
-                        sp[k].dst_w = dw;
-                        sp[k].dst_h = dh;
-                        sp[k].sharp = fabsf(dw - (float)r->img.w) < 0.05f &&
-                                      fabsf(dh - (float)r->img.h) < 0.05f &&
-                                      fabsf(dx - floorf(dx + 0.5f)) < 0.05f &&
-                                      fabsf(ry - floorf(ry + 0.5f)) < 0.05f;
+                        const int out_w = (int)lrintf(dw);
+                        const int out_h = (int)lrintf(dh);
+                        const int want_upscale = r->img.w >= 2 && r->img.h >= 2 &&
+                                                 dw > (float)r->img.w * 1.15f && dh > (float)r->img.h * 1.15f &&
+                                                 out_w > 0 && out_h > 0 && out_w <= 4096 && out_h <= 2160 &&
+                                                 (size_t)out_w * (size_t)out_h <= 4u * 1024u * 1024u;
+                        if (up && want_upscale && px_changed &&
+                            pgs_upscale_sharp(&r->img, out_w, out_h, &up[k]) == 0) {
+                            sp[k].px = up[k].px;
+                            sp[k].w = out_w;
+                            sp[k].h = out_h;
+                            sp[k].dst_x = floorf(dx + 0.5f);
+                            sp[k].dst_y = floorf(ry + 0.5f);
+                            sp[k].dst_w = (float)out_w;
+                            sp[k].dst_h = (float)out_h;
+                            sp[k].sharp = 1;
+                        } else if (up && want_upscale && !px_changed) {
+                            sp[k].px = NULL;
+                            sp[k].w = out_w;
+                            sp[k].h = out_h;
+                            sp[k].dst_x = floorf(dx + 0.5f);
+                            sp[k].dst_y = floorf(ry + 0.5f);
+                            sp[k].dst_w = (float)out_w;
+                            sp[k].dst_h = (float)out_h;
+                            sp[k].sharp = 1;
+                        } else {
+                            sp[k].px = r->img.px;
+                            sp[k].w = r->img.w;
+                            sp[k].h = r->img.h;
+                            sp[k].dst_x = dx;
+                            sp[k].dst_y = ry;
+                            sp[k].dst_w = dw;
+                            sp[k].dst_h = dh;
+                            sp[k].sharp = fabsf(dw - (float)r->img.w) < 0.05f &&
+                                          fabsf(dh - (float)r->img.h) < 0.05f &&
+                                          fabsf(dx - floorf(dx + 0.5f)) < 0.05f &&
+                                          fabsf(ry - floorf(ry + 0.5f)) < 0.05f;
+                        }
                     }
                     upload(ctx, sp, e->n, px_changed);
+                    if (up) {
+                        for (int k = 0; k < e->n; k++)
+                            ui_image_free(&up[k]);
+                        if (up != stack_up)
+                            free(up);
+                    }
                     if (sp != stack_sp)
                         free(sp);
                 }
