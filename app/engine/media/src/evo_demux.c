@@ -463,7 +463,7 @@ packet_queue_clear(
          * EOF. Restart it if this session reached EOF before seeking.
          */
         if (
-            audio_ctx &&
+            (audio_ctx || jelly5_bs_active()) &&
             !audio_decode_thread_running
         ) {
             audio_decode_thread_running = 1;

@@ -193,18 +193,13 @@ int prospero_audio_resampler_configure(
         return 0;
     }
 
-    /* Jelly5: only for the 7.1 port. On stereo, scaling the whole downmix so
-     * that it can never clip made 5.1 play several dB quieter than stereo
-     * (ProsperoTV 273f2e0); the mix keeps the source's level instead, and the
-     * output's limiter holds the peaks (jelly5_dsp). */
-    prospero_audio_downmix = input_layout.nb_channels > out_channels;
-    if (out_channels == 8)
-        av_opt_set_double(
-            prospero_audio_swr,
-            "rematrix_maxval",
-            1.0,
-            0
-        );
+    /* Jelly5: keep the source's level instead of applying libswresample's
+     * rematrix_maxval=1.0 normalization (which attenuated 5.1 -> stereo and
+     * multi-channel -> 7.1 mixes). The output limiter in jelly5_dsp caps peaks
+     * at -1 dBFS whenever channels are remixed. */
+    prospero_audio_downmix =
+        input_layout.nb_channels > out_channels ||
+        (out_channels == 8 && input_layout.nb_channels >= 6 && input_layout.nb_channels != 8);
 
     av_opt_set_double(
         prospero_audio_swr,

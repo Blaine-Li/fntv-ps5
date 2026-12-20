@@ -62,6 +62,8 @@ int jelly5_bs_media_samples(void);
 const int16_t *jelly5_bs_silence(void);
 /* Seek / flush: everything buffered goes. */
 void jelly5_bs_reset(void);
+/* End of stream: emit any frames still held by the packer (e.g. E-AC-3). */
+void jelly5_bs_flush(volatile int *running);
 
 #ifdef __cplusplus
 }

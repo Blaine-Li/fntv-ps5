@@ -88,12 +88,9 @@ int64_t now_ms()
 /* Null data (data type 0): the preamble, then zeros, a grain at a time. */
 void send_null_bursts(int handle, int ms)
 {
-    static int16_t grain[1024 * 2];
-    std::memset(grain, 0, sizeof grain);
-    grain[0] = (int16_t)jelly5::iec61937::kSync1;
-    grain[1] = (int16_t)jelly5::iec61937::kSync2;
+    ensure_null_burst();
     for (long n = (long)ms * s_carrier / 1000 / s_grain; n > 0; n--)
-        sceAudioOutOutput(handle, grain);
+        sceAudioOutOutput(handle, s_null);
 }
 
 /* What the TV or receiver lists. The system returns its EDID audio part: a
@@ -194,7 +191,10 @@ int jelly5_bs_open(int codec_id, int profile, int sample_rate, int channels)
     sceAudioOutInit();
     const int sink = jelly5_bs_sink_formats();   /* unreadable (-1): nothing is assumed, decoded here */
     if (sink < 0 || !(sink & want)) {
-        evo_bt("bitstream: %s not listed by the TV/receiver (formats %#x): decoded here", s_name, sink);
+        if (sink < 0)
+            evo_bt("bitstream: %s disabled (sink EDID unreadable): decoded here", s_name);
+        else
+            evo_bt("bitstream: %s not listed by the TV/receiver (formats %#x): decoded here", s_name, sink);
         return -1;
     }
     const int cfg = sceAudioOutExConfigureOutput(0, 0, mode, 255, 0);
@@ -305,6 +305,20 @@ void jelly5_bs_reset(void)
     s_read = s_write = s_count = 0;
     s_first_pts_us.store(-1);
     s_gen++;
+}
+
+void jelly5_bs_flush(volatile int *running)
+{
+    if (!s_active.load())
+        return;
+    const unsigned gen = s_gen.load();
+    if (s_packer_gen != gen)
+        return;
+    s_packer.flush([&](const uint16_t *words, size_t n, int64_t bpts) {
+        if (s_first_pts_us.load() < 0 && bpts >= 0 && s_gen.load() == gen)
+            s_first_pts_us.store(bpts);
+        push(words, n, gen, running);
+    });
 }
 
 } // extern "C"

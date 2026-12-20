@@ -1151,66 +1151,64 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
         }
     }
 
-    // Initialize Audio Decoder if audio present
+    // Initialize Audio Decoder / HDMI bitstream if audio present
     if (audio_stream_index >= 0) {
         AVStream* aStream = play_fmt->streams[audio_stream_index];
-        const AVCodec* aDec = avcodec_find_decoder(aStream->codecpar->codec_id);
-        if (aDec) {
+        const AVCodecParameters* apar = aStream->codecpar;
+        int chCount = apar->ch_layout.nb_channels;
+        int handle = -1;
+
+        sceAudioOutInit();
+        /* Jelly5: try HDMI bitstream first (Innstillinger: HDMI-bitstrøm) for a
+         * film or episode in Dolby Digital (Plus) or DTS the TV/receiver lists,
+         * avoiding opening an unused FFmpeg decoder. Music and PS VR2 stay PCM. */
+        evo_audio_port_float = 1;
+        evo_audio_spatial = 0;
+        jelly5_bs_settle();   /* right after a bitstream: the receiver's switch */
+        const bool vr = jelly5_vr_active() != 0;
+        if (video_stream_index >= 0 && !vr) {
+            handle = jelly5_bs_open(apar->codec_id, apar->profile, apar->sample_rate, chCount);
+            if (handle >= 1) {
+                evo_audio_channels = 2;
+                evo_audio_port_float = 0;
+                evo_audio_set_speed(1.0f);   /* a speed left from the last item: not for a bitstream */
+            }
+        }
+
+        if (handle >= 1) {
+            audio_handle = handle;
+            detected_audio_rate = apar->sample_rate > 0 ? apar->sample_rate : 48000;
+            audio_queue_read = 0;
+            audio_queue_write = 0;
+            audio_queue_count = 0;
+            evo_audio_flush_speed();
+            audio_accum_pos = 0;
+            prospero_audio_resampler_reset();
+            evo_bt("PlaybackController: audio port bitstream %s (handle %d)", jelly5_bs_name(), handle);
+        } else if (const AVCodec* aDec = avcodec_find_decoder(apar->codec_id)) {
             audio_ctx = avcodec_alloc_context3(aDec);
-            if (audio_ctx && avcodec_parameters_to_context(audio_ctx, aStream->codecpar) >= 0) {
+            if (audio_ctx && avcodec_parameters_to_context(audio_ctx, apar) >= 0) {
                 /*
                  * Without pkt_timebase, libavcodec cannot rebase timestamps
-                 * when it discards a codec's priming samples, and logs
-                 * "Could not update timestamps for skipped samples". Opus
-                 * always has pre-skip, so that path runs on its very first
-                 * frame and essentially never for AAC/AC-3/E-AC-3 - which is
-                 * exactly the pattern the codec sweep measured. The video and
-                 * subtitle decoders have always set this; audio never did.
+                 * when it discards a codec's priming samples (e.g. Opus pre-skip).
                  */
                 audio_ctx->pkt_timebase = aStream->time_base;
                 if (avcodec_open2(audio_ctx, aDec, nullptr) >= 0) {
-                    sceAudioOutInit();
-
                     /*
                      * The grain passed to sceAudioOutOpen is how many frames
                      * sceAudioOutOutput() consumes per call, and the output
-                     * thread hands it whole AUDIO_BLOCK_SAMPLES blocks. Open
-                     * the port with any other grain and the tail of every
-                     * block is silently discarded while audio_samples_played
-                     * still advances by a full block - the audio clock then
-                     * runs fast by exactly that ratio and drags the
-                     * audio-mastered video pacing along with it.
+                     * thread hands it whole AUDIO_BLOCK_SAMPLES blocks.
                      */
-                    int chCount = audio_ctx->ch_layout.nb_channels;
-                    int handle = -1;
+                    chCount = audio_ctx->ch_layout.nb_channels;
 
                     /* 32-bit float ports first (FLOAT_8CH 5, FLOAT_STEREO 4), so
                      * 24-bit lossless audio keeps its resolution; 16-bit ports
-                     * (S16_8CH 2, S16_STEREO 1) only if those are refused. The
-                     * test switch "audio_s16=1" (vdec.conf) opens 16-bit ports
-                     * only, to check what reaches HDMI bit for bit. */
+                     * (S16_8CH 2, S16_STEREO 1) only if those are refused. */
                     bool s16_only = false;
 #ifdef NUVIO_APP
                     s16_only = std::strstr(nuvio_vdec_conf, "audio_s16=1") != nullptr;
 #endif
-                    evo_audio_port_float = 1;
-                    /* Jelly5: HDMI bitstream (Innstillinger: HDMI-bitstrøm) for a film or
-                     * episode in Dolby Digital (Plus) or DTS the TV or receiver takes:
-                     * a stereo S16 carrier port, nothing decoded here. Music stays PCM. */
-                    jelly5_bs_settle();   /* right after a bitstream: the receiver's switch */
-                    /* Jelly5: in the PS VR2 the system plays a stereo port in the headset;
-                     * a bitstream or a surround port goes out over HDMI to the TV. */
-                    const bool vr = jelly5_vr_active() != 0;
-                    if (video_stream_index >= 0 && !vr) {
-                        handle = jelly5_bs_open(aStream->codecpar->codec_id, aStream->codecpar->profile,
-                                                aStream->codecpar->sample_rate, chCount);
-                        if (handle >= 1) {
-                            evo_audio_channels = 2;
-                            evo_audio_port_float = 0;
-                            evo_audio_set_speed(1.0f);   /* a speed left from the last item: not for a bitstream */
-                        }
-                    }
-                    if (handle < 1 && chCount > 2 && !vr) {
+                    if (chCount > 2 && !vr) {
                         handle = s16_only ? -1
                                           : sceAudioOutOpen(0xFF, 0, 0, AUDIO_BLOCK_SAMPLES, 48000,
                                                             5 /* FLOAT_8CH */);
@@ -1244,7 +1242,6 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
                     /* Jelly5: PS VR2 spatial sound. The source's channels stay in the
                      * queue (5.1 / 7.1 as 8, the rest as 2) and are rendered to this
                      * stereo port for the head, as virtual speakers round the screen. */
-                    evo_audio_spatial = 0;
                     if (vr && handle >= 1) {
                         evo_audio_channels = chCount > 2 ? 8 : 2;
                         evo_audio_spatial = 1;
@@ -1275,17 +1272,15 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
 
                     /*
                      * Offload AAC/MP3 to libSceAudiodec when it will take the
-                     * stream. audio_ctx stays open either way: it is what the
-                     * OSD reads for codec metadata, and it is the fallback the
-                     * decode thread drops to if a native AU ever fails.
+                     * stream. audio_ctx stays open either way for metadata and fallback.
                      */
                     evo_adec_open_params ap;
                     std::memset(&ap, 0, sizeof(ap));
-                    ap.codec_id = aStream->codecpar->codec_id;
-                    ap.sample_rate = aStream->codecpar->sample_rate;
+                    ap.codec_id = apar->codec_id;
+                    ap.sample_rate = apar->sample_rate;
                     ap.channels = chCount;
-                    ap.extradata = aStream->codecpar->extradata;
-                    ap.extradata_size = aStream->codecpar->extradata_size;
+                    ap.extradata = apar->extradata;
+                    ap.extradata_size = apar->extradata_size;
 
                     evo_adec_backend achosen = EVO_ADEC_BACKEND_FFMPEG;
                     g_adec = evo_adec_open(&ap, &achosen);
@@ -1455,7 +1450,7 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
     // Start background worker threads
     demux_thread_running = 1;
     video_thread_running = (video_stream_index >= 0) ? 1 : 0;
-    audio_decode_thread_running = (audio_ctx != nullptr) ? 1 : 0;
+    audio_decode_thread_running = (audio_ctx != nullptr || jelly5_bs_active()) ? 1 : 0;
     audio_thread_running = (audio_handle >= 1) ? 1 : 0;
 
     evo_boot_log("  pb: threads demux=1 video=%d adec=%d aout=%d",

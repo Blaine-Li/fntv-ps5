@@ -92,8 +92,10 @@ static evo_pcm_t audio_queue[AUDIO_QUEUE_BLOCKS][AUDIO_BLOCK_SAMPLES * EVO_AUDIO
  * that is playing (evo_audio_play_speed). */
 static volatile float s_speed = 1.0f;
 static volatile float s_play_speed = 1.0f;
-static volatile int s_bs_align_pending = 0;
+static volatile int s_align_pending = 0;
 static volatile int s_tempo_flush;
+static volatile int s_dsp_reset;
+static volatile int s_frac_reset;
 void evo_audio_set_speed(float speed)
 {
     if (jelly5_bs_active()) {   /* an HDMI bitstream plays as it is: the receiver decodes it */
@@ -104,7 +106,7 @@ void evo_audio_set_speed(float speed)
 }
 float evo_audio_speed(void) { return jelly5_bs_active() ? 1.0f : s_speed; }
 float evo_audio_play_speed(void) { return s_play_speed; }
-void evo_audio_flush_speed(void) { s_tempo_flush = 1; }
+void evo_audio_flush_speed(void) { s_tempo_flush = 1; s_dsp_reset = 1; s_frac_reset = 1; }
 int evo_audio_port_float = 1;
 volatile int audio_queue_read = 0;
 volatile int audio_queue_write = 0;
@@ -364,33 +366,43 @@ void *audio_output_thread(void *arg) {
                 }
                 continue;
             }
-            if (jelly5_bs_active()) {
+            /* Jelly5: align the audio clock to first_video_pts_seconds once both
+             * are known after open/seek (covers the 25 ms discard slack, codec
+             * priming, and dropped dependent E-AC-3 frames). */
+            const int bs = jelly5_bs_active();
+            const int64_t bs_first_us = bs ? jelly5_bs_first_pts_us() : -1;
+            if (s_align_pending && first_video_pts_seconds >= 0.0 &&
+                (bs_first_us >= 0 || first_audio_pts_seconds >= 0.0)) {
+                const double a0 = bs_first_us >= 0 ? (double)bs_first_us / 1000000.0
+                                                   : first_audio_pts_seconds;
+                const double skew = a0 - first_video_pts_seconds;
+                if (skew > 0.015 && skew < 5.0 && video_rel < skew && video_stuck_iters < 125) {
+                    /* Audio starts after the first shown frame: hold with silence
+                     * (or IEC 61937 null bursts) until video reaches it. */
+                    if (bs) {
+                        video_stuck_iters += 2;
+                        sceAudioOutOutput(audio_handle, jelly5_bs_silence());
+                    } else {
+                        video_stuck_iters++;
+                        usleep(2000);
+                    }
+                    continue;
+                }
+                if (skew > 0.015 && skew < 5.0)
+                    audio_clock_shift += (long long)((video_rel < skew ? video_rel : skew) * 48000.0);
+                else if (skew < -0.015 && skew > -5.0)
+                    audio_clock_shift += (long long)(skew * 48000.0);
+                s_align_pending = 0;
+                if (fabs(skew) > 0.015)
+                    evo_bt("%s: sync a=%.3f v=%.3f skew=%+.3f s vrel=%.3f",
+                           bs ? jelly5_bs_name() : "pcm", a0, first_video_pts_seconds, skew, video_rel);
+            }
+            if (bs) {
                 /* Jelly5: HDMI bitstream. One port grain of IEC 61937 bursts at a
                  * time, untouched (no gain, speed or night mode can apply). The
                  * clock moves on by the 48 kHz media samples a grain carries;
                  * an empty buffer sends IEC 61937 null bursts and leaves the clock alone. */
                 s_play_speed = 1.0f;
-                const int64_t bs_first_us = jelly5_bs_first_pts_us();
-                if (s_bs_align_pending && first_video_pts_seconds >= 0.0 &&
-                    (bs_first_us >= 0 || first_audio_pts_seconds >= 0.0)) {
-                    const double a0 = bs_first_us >= 0 ? (double)bs_first_us / 1000000.0
-                                                       : first_audio_pts_seconds;
-                    const double skew = a0 - first_video_pts_seconds;
-                    if (skew > 0.015 && skew < 5.0 && video_rel < skew && video_stuck_iters < 125) {
-                        /* Audio starts after the first shown frame: keep the receiver locked
-                         * on null bursts until video reaches the first audio burst. */
-                        video_stuck_iters += 2;
-                        sceAudioOutOutput(audio_handle, jelly5_bs_silence());
-                        continue;
-                    }
-                    if (skew > 0.015 && skew < 5.0)
-                        audio_clock_shift = (long long)((video_rel < skew ? video_rel : skew) * 48000.0);
-                    else if (skew < -0.015 && skew > -5.0)
-                        audio_clock_shift = (long long)(skew * 48000.0);
-                    s_bs_align_pending = 0;
-                    evo_bt("bitstream: sync a=%.3f v=%.3f skew=%+.3f s vrel=%.3f (%s)",
-                           a0, first_video_pts_seconds, skew, video_rel, jelly5_bs_name());
-                }
                 const int16_t *grain = pb_prebuffer_hold ? NULL : jelly5_bs_pop();   /* rebuffering: hold */
                 if (grain) {
                     sceAudioOutOutput(audio_handle, grain);
@@ -428,6 +440,10 @@ void *audio_output_thread(void *arg) {
                 }
                 {   /* media samples: what this block was made from */
                     static double frac;
+                    if (s_frac_reset) {
+                        s_frac_reset = 0;
+                        frac = 0.0;
+                    }
                     const double adv = media + frac;
                     const long long whole = (long long)adv;
                     frac = adv - (double)whole;
@@ -448,42 +464,6 @@ void *audio_output_thread(void *arg) {
         }
     }
     return NULL;
-}
-
-static float audio_get_sample(AVFrame *af, int ch, int i) {
-    int channels = af->ch_layout.nb_channels;
-    if (channels <= 0) channels = 2;
-
-    if (ch >= channels) ch = channels - 1;
-    if (ch < 0) ch = 0;
-
-    if (af->format == AV_SAMPLE_FMT_FLTP) {
-        float *d = (float*)af->data[ch];
-        return d ? d[i] : 0.0f;
-    }
-
-    if (af->format == AV_SAMPLE_FMT_FLT) {
-        float *d = (float*)af->data[0];
-        return d ? d[i * channels + ch] : 0.0f;
-    }
-
-    if (af->format == AV_SAMPLE_FMT_S16P) {
-        int16_t *d = (int16_t*)af->data[ch];
-        return d ? ((float)d[i] / 32768.0f) : 0.0f;
-    }
-
-    if (af->format == AV_SAMPLE_FMT_S16) {
-        int16_t *d = (int16_t*)af->data[0];
-        return d ? ((float)d[i * channels + ch] / 32768.0f) : 0.0f;
-    }
-
-    return 0.0f;
-}
-
-static int16_t audio_float_to_s16(float v) {
-    if (v > 1.0f) v = 1.0f;
-    if (v < -1.0f) v = -1.0f;
-    return (int16_t)(v * 30000.0f);
 }
 
 /* ---- Jelly5: output gain and night mode -------------------------------------
@@ -519,6 +499,11 @@ static float soft_limit(float x)
 
 static void jelly5_dsp(float *s, int frames, int ch)
 {
+    if (s_dsp_reset) {
+        s_dsp_reset = 0;
+        s_env = 0.0f;
+        s_lim = 1.0f;
+    }
     const int night = s_night;
     const float target = s_gain_target;
     const int limit = !night && prospero_audio_resampler_downmixing();   /* night has its own */
@@ -709,9 +694,46 @@ evo_adec *g_adec = NULL;
  * with room to spare and matches the capacity the reference PoC uses. */
 static int16_t g_adec_pcm[32 * 1024];
 
+/* Shared timestamp-jump tracker (keeps audio_clock_seconds moving with large
+ * stream jumps on both PCM and bitstream tracks). */
+static void track_audio_pts_jump(double p, int reset, int apply_shift)
+{
+    static double s_gap_last = -1.0, s_gap_typ = 0.0;
+    if (reset) {
+        s_gap_last = -1.0;
+        s_gap_typ = 0.0;
+    }
+    if (apply_shift && s_gap_last >= 0.0) {
+        const double d = p - s_gap_last;
+        if (d > 0.0 && d < 0.25) {
+            if (s_gap_typ <= 0.0 || d < s_gap_typ)
+                s_gap_typ = d;   /* the smallest step seen: one packet */
+        } else if (s_gap_typ > 0.0 && fabs(d) < 120.0 && fabs(d - s_gap_typ) > 0.3) {
+            const double gap = d - s_gap_typ;
+            audio_clock_shift += (long long)(gap * 48000.0);
+            evo_bt("nuvio: utc=%lld sound timestamps jump %+.2f s (at sound %.1f s) - the clock moves with them; "
+                   "shift now %+.2f s", (long long)time(NULL), gap, p,
+                   (double)audio_clock_shift / 48000.0);
+        }
+    }
+    s_gap_last = p;
+}
+
+static void note_first_audio_pts(double pts_s)
+{
+    audio_pts_seconds = pts_s;
+    if (first_audio_pts_seconds < 0.0) {
+        first_audio_pts_seconds = pts_s;
+        audio_clock_shift = 0;
+        s_align_pending = 1;
+        anchor_resume_base();
+    }
+}
+
 void *audio_decode_thread_func(void *arg) {
     AVFrame *af = av_frame_alloc();
     if (!af) return NULL;
+    int bs_eof_flushed = 0;
 
     while (audio_decode_thread_running) {
         if (audio_decode_hold) {   /* a seek is flushing: stay out until it is done */
@@ -799,6 +821,10 @@ void *audio_decode_thread_func(void *arg) {
             }
         }
         if (!pkt) {
+            if (jelly5_bs_active() && video_decode_done && !bs_eof_flushed) {
+                jelly5_bs_flush(&audio_decode_thread_running);
+                bs_eof_flushed = 1;
+            }
             /*
              * Do not terminate at EOF. The demux thread stays alive
              * so an in-place backward seek can refill this queue.
@@ -811,63 +837,47 @@ void *audio_decode_thread_func(void *arg) {
 
             continue;
         }
+        bs_eof_flushed = 0;
 
         if (jelly5_bs_active()) {
-            /* Jelly5: HDMI bitstream - the packet goes to the receiver as it is. A gap
-             * in the packets' timestamps is played as null bursts, so the clock (which
-             * counts what is played) stays on the media's timeline. */
+            /* Jelly5: HDMI bitstream - the packet goes to the receiver as it is. Small
+             * positive gaps play as IEC 61937 null bursts; large/negative jumps or
+             * duration-less streams adjust audio_clock_shift like PCM. */
             static double s_next = -1.0;
             int64_t pkt_pts_us = -1;
             if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
                 const AVRational tb = play_fmt->streams[audio_stream_index]->time_base;
-                audio_pts_seconds = pkt->pts * av_q2d(tb);
-                pkt_pts_us = (int64_t)(audio_pts_seconds * 1000000.0);
-                if (first_audio_pts_seconds < 0.0) {
-                    first_audio_pts_seconds = audio_pts_seconds;
-                    audio_clock_shift = 0;
-                    s_bs_align_pending = 1;
-                    anchor_resume_base();
+                const double p = pkt->pts * av_q2d(tb);
+                const int is_first = first_audio_pts_seconds < 0.0;
+                pkt_pts_us = (int64_t)(p * 1000000.0);
+                note_first_audio_pts(p);
+                if (is_first)
                     s_next = -1.0;   /* a new start (open, seek) */
-                }
-                const double gap = s_next >= 0.0 ? audio_pts_seconds - s_next : 0.0;
-                if (gap > 0.02 && gap < 5.0)
+                const double gap = s_next >= 0.0 ? p - s_next : 0.0;
+                if (s_next >= 0.0 && gap > 0.02 && gap < 5.0) {
                     jelly5_bs_gap(gap, &audio_decode_thread_running);
-                s_next = pkt->duration > 0 ? audio_pts_seconds + pkt->duration * av_q2d(tb) : -1.0;
+                    track_audio_pts_jump(p, is_first, 0);
+                } else if (s_next >= 0.0 && fabs(gap) < 120.0 && (gap >= 5.0 || gap < -0.3)) {
+                    audio_clock_shift += (long long)(gap * 48000.0);
+                    track_audio_pts_jump(p, is_first, 0);
+                    evo_bt("bitstream: timestamps jump %+.2f s (at %.1f s) - shift now %+.2f s",
+                           gap, p, (double)audio_clock_shift / 48000.0);
+                } else {
+                    track_audio_pts_jump(p, is_first, s_next < 0.0);
+                }
+                s_next = pkt->duration > 0 ? p + pkt->duration * av_q2d(tb) : -1.0;
             }
             jelly5_bs_feed(pkt->data, pkt->size, pkt_pts_us, &audio_decode_thread_running);
             av_packet_free(&pkt);
             continue;
         }
 
-        /*
-         * A jump in this packet's timestamp against the run of the
-         * ones before it (the usual step between packets is learned as it goes; AAC in
-         * a TS is 21 ms, several frames in one PES up to ~0.2 s) moves the clock by the
-         * same amount. Below 0.3 s nothing moves (jitter, the splice fix's holes); past
-         * 120 s it is a new timeline (a wrap, a restart) and is left to the anchors.
-         */
         if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
-            static double s_gap_last = -1.0, s_gap_typ = 0.0;
             const double p = pkt->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
-            if (first_audio_pts_seconds < 0.0) {   /* the first packet after an open or seek */
-                s_gap_last = -1.0;
-                s_gap_typ = 0.0;
+            const int is_first = first_audio_pts_seconds < 0.0;
+            if (is_first)
                 audio_clock_shift = 0;
-            }
-            if (s_gap_last >= 0.0) {
-                const double d = p - s_gap_last;
-                if (d > 0.0 && d < 0.25) {
-                    if (s_gap_typ <= 0.0 || d < s_gap_typ)
-                        s_gap_typ = d;   /* the smallest step seen: one packet */
-                } else if (s_gap_typ > 0.0 && fabs(d) < 120.0 && fabs(d - s_gap_typ) > 0.3) {
-                    const double gap = d - s_gap_typ;
-                    audio_clock_shift += (long long)(gap * 48000.0);
-                    evo_bt("nuvio: utc=%lld sound timestamps jump %+.2f s (at sound %.1f s) - the clock moves with them; "
-                           "shift now %+.2f s", (long long)time(NULL), gap, p,
-                           (double)audio_clock_shift / 48000.0);
-                }
-            }
-            s_gap_last = p;
+            track_audio_pts_jump(p, is_first, 1);
         }
 
         /*
@@ -901,14 +911,9 @@ void *audio_decode_thread_func(void *arg) {
                         /* Jelly5: whole frames only (what nb_samples holds). */
                         memcpy(af->data[0], g_adec_pcm,
                                (size_t)af->nb_samples * (size_t)ch * sizeof(int16_t));
-                        if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
-                            audio_pts_seconds = pkt->pts *
-                                av_q2d(play_fmt->streams[audio_stream_index]->time_base);
-                            if (first_audio_pts_seconds < 0.0) {
-                                first_audio_pts_seconds = audio_pts_seconds;
-                                anchor_resume_base();
-                            }
-                        }
+                        if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0)
+                            note_first_audio_pts(pkt->pts *
+                                                 av_q2d(play_fmt->streams[audio_stream_index]->time_base));
                         mix_audio_frame_to_queue(af);
                     }
                     av_frame_unref(af);
@@ -916,15 +921,10 @@ void *audio_decode_thread_func(void *arg) {
             }
         }
 
-        if (!handled_natively && avcodec_send_packet(audio_ctx, pkt) == 0) {
+        if (!handled_natively && audio_ctx && avcodec_send_packet(audio_ctx, pkt) == 0) {
             while (audio_decode_thread_running && avcodec_receive_frame(audio_ctx, af) == 0) {
-                if (af->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
-                    audio_pts_seconds = af->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
-                    if (first_audio_pts_seconds < 0.0) {
-                        first_audio_pts_seconds = audio_pts_seconds;
-                        anchor_resume_base();
-                    }
-                }
+                if (af->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0)
+                    note_first_audio_pts(af->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base));
 
                 mix_audio_frame_to_queue(af);
                 av_frame_unref(af);
