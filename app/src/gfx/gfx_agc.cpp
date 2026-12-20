@@ -68,6 +68,8 @@ uint64_t s_frame = 0;
 Texture *s_white = nullptr;
 Texture *s_shadow = nullptr;    /* a blurred rounded box for drop shadows */
 Texture *s_rim = nullptr;       /* a rounded box's lit edge, for glass */
+Texture *s_glass_shadow = nullptr; /* tall glass panes' inner shadow/thickness (9-slice) */
+Texture *s_glass_hi = nullptr;     /* tall glass panes' lit bevel + hairline (9-slice) */
 std::vector<Rect> s_scissors;
 std::vector<float> s_opacity_stack;
 float s_opacity = 1.f;            /* product of the stack */
@@ -645,6 +647,99 @@ Texture *make_rim_texture()
     return texture_from_pixels(px.data(), n, n, n);
 }
 
+/* Build 9-slice inner shadow and lit bevel/hairline textures matching
+ * liquid_glass.pipe at a small pane's reference thickness (h=192 @ 4K, r=48)
+ * with a smooth corner normal so tall glass panes keep the same thick glass
+ * look without the 45-degree diagonal seam. */
+void make_glass_edge_textures(Texture **out_shadow, Texture **out_hi)
+{
+    const int n = 256;
+    const float cx = n * 0.5f, half = n * 0.5f, rad = 64.f;
+    const float px_per_texel = 48.f / rad;   /* r=24 logical (48 px @ 4K) -> 64 texels */
+    const float h_ref = 192.f;               /* small card half-height @ 4K: 0.22*192=42.2 < 48 */
+    const float ll = std::sqrt(0.55f * 0.55f + 0.83f * 0.83f);
+    const float lx = -0.55f / ll, ly = -0.83f / ll;
+    auto smoothstep = [](float e0, float e1, float x) {
+        const float t = std::clamp((x - e0) / (e1 - e0), 0.f, 1.f);
+        return t * t * (3.f - 2.f * t);
+    };
+    std::vector<uint32_t> sh((size_t)n * n, 0), hi((size_t)n * n, 0);
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            const float qx = std::fabs(x + 0.5f - cx) - (half - rad);
+            const float qy = std::fabs(y + 0.5f - cx) - (half - rad);
+            const float ox = std::max(qx, 0.f), oy = std::max(qy, 0.f);
+            const float d_tex = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.f) - rad;
+            const float d = d_tex * px_per_texel;
+            const float cov = std::clamp(0.5f - d, 0.f, 1.f);
+            if (cov <= 0.f || -d > 0.22f * h_ref + 2.f)
+                continue;
+            float nx = 0.f, ny = 0.f;
+            if (ox > 0.f || oy > 0.f) {
+                const float l = std::sqrt(ox * ox + oy * oy);
+                nx = ox / l;
+                ny = oy / l;
+            } else {
+                const float denom = std::max(std::max(-qx, -qy), 0.f) + 1e-4f;
+                float k = std::clamp(0.5f + 0.5f * (qx - qy) / denom, 0.f, 1.f);
+                k = k * k * (3.f - 2.f * k);
+                nx = k;
+                ny = 1.f - k;
+                const float l = std::sqrt(nx * nx + ny * ny);
+                nx /= l;
+                ny /= l;
+            }
+            nx *= (x + 0.5f < cx) ? -1.f : 1.f;
+            ny *= (y + 0.5f < cx) ? -1.f : 1.f;
+
+            const float lit = nx * lx + ny * ly;
+            const float edge = 1.f - smoothstep(0.f, 0.12f * h_ref, -d);
+            const float inner = smoothstep(1.5f, 4.f, -d) * (1.f - smoothstep(4.f, 14.f, -d));
+            const float band = 1.f - smoothstep(0.f, 0.22f * h_ref, -d);
+            const float hair = 1.f - smoothstep(0.f, 1.4f, -d);
+            const float side = 0.45f * std::pow(std::max(lit, 0.f), 1.5f) +
+                               0.12f * std::pow(std::max(-lit, 0.f), 1.5f);
+            const float dark = inner * (0.10f + 0.12f * std::max(-lit, 0.f)) +
+                               0.32f * std::max(-lit, 0.f) * edge;
+            const float glow = (band * band * side * 0.45f + hair * side * 0.6f) * 1.25f +
+                               0.09f * std::max(lit, 0.f) * edge;
+            const uint32_t sa = (uint32_t)(std::clamp(dark * cov, 0.f, 1.f) * 255.f + 0.5f);
+            const uint32_t wa = (uint32_t)(std::clamp(glow * cov, 0.f, 1.f) * 255.f + 0.5f);
+            sh[(size_t)y * n + x] = sa << 24;
+            hi[(size_t)y * n + x] = (wa << 24) | (wa << 16) | (wa << 8) | wa;
+        }
+    }
+    *out_shadow = texture_from_pixels(sh.data(), n, n, n);
+    *out_hi = texture_from_pixels(hi.data(), n, n, n);
+}
+
+void draw_nine_slice(const Rect &r, float radius, const Texture *tex, float opacity)
+{
+    if (!tex || opacity <= 0.f || r.w < 2 * radius || r.h < 2 * radius)
+        return;
+    const float xs[4] = {r.x, r.x + radius, r.x + r.w - radius, r.x + r.w};
+    const float ys[4] = {r.y, r.y + radius, r.y + r.h - radius, r.y + r.h};
+    const float us[4] = {0.f, 0.25f, 0.75f, 1.f};
+    const uint32_t c = premul(0xffffffffu, opacity);
+    Vertex v[16];
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++)
+            v[j * 4 + i] = {xs[i], ys[j], c, us[i], us[j]};
+    uint16_t idx[48];
+    int n = 0;
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++) {
+            if (i == 1 && j == 1)
+                continue;
+            const uint16_t a = (uint16_t)(j * 4 + i);
+            const uint16_t q[6] = {a, (uint16_t)(a + 1), (uint16_t)(a + 4), (uint16_t)(a + 4),
+                                   (uint16_t)(a + 1), (uint16_t)(a + 5)};
+            std::memcpy(idx + n, q, sizeof q);
+            n += 6;
+        }
+    draw_mesh(v, 16, idx, n, tex, nullptr, 0);
+}
+
 } // namespace
 
 bool init()
@@ -660,6 +755,7 @@ bool init()
     s_white = texture_from_pixels(white, 2, 2, 2);
     s_shadow = make_shadow_texture();
     s_rim = make_rim_texture();
+    make_glass_edge_textures(&s_glass_shadow, &s_glass_hi);
     evo_bt("gfx: %dx%d scale %.2f white=%p shadow=%p", s_pw, s_ph, s_scale, (void *)s_white, (void *)s_shadow);
     return s_white != nullptr;
 }
@@ -1253,9 +1349,15 @@ int backdrop_blur(const Rect &r, float radius, float sigma, float opacity, float
 #endif
     restore_scissor();
     if (result == 2 && radius > 0.f && glass_tall_rim(r, radius)) {
-        /* Draw the smooth 9-slice lit rim because glass_pass skipped its
-         * normal-dependent rim/refraction on tall panes (see glass_tall_rim). */
-        rim(r, radius, 0.85f * opacity);
+        /* Draw the matching thick glass bevel, inner shadow, and lit rim via
+         * smooth 9-slice textures because glass_pass skipped its normal-dependent
+         * rim/refraction on tall panes (see glass_tall_rim). */
+        if (s_glass_shadow && s_glass_hi) {
+            draw_nine_slice(r, radius, s_glass_shadow, opacity);
+            draw_nine_slice(r, radius, s_glass_hi, opacity);
+        } else {
+            rim(r, radius, 0.85f * opacity);
+        }
     }
     if (result == 1) {
         /* The blurred backdrop into the panel's rounded shape, as through a lens: a
