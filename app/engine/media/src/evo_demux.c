@@ -9,8 +9,8 @@
  */
 #include "jelly5_bitstream.h"
 #include "evo_demux.h"
-#include "evo_thread.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -63,12 +63,11 @@ extern double   video_clock_seconds;
 
 extern AVPacket *video_pending_pkt;
 extern AVPacket *video_video_pending_pkt;
-extern volatile int video_thread_running;  /* evo_playback.c */
-extern volatile int video_decode_parked;
-extern volatile int video_decode_hold;
-extern volatile int audio_decode_hold;          /* evo_audio_out.c: the same handshake for audio */
-extern volatile int audio_decode_parked;
-extern volatile int audio_decode_thread_running;
+extern atomic_int video_decode_parked;
+extern atomic_int video_decode_hold;
+extern atomic_int audio_seek_hold;
+extern atomic_int audio_decode_parked;
+extern atomic_int audio_output_parked;
 
 extern int      playback_profile;
 extern int      video_packet_cap;
@@ -243,95 +242,23 @@ static int prospero_process_seek_request(void) {
         evo_demux_seek_target_us(target_seconds)
     );
 
-    /*
-     * Wait for the video decode thread to be out of the decoder before
-     * anything below touches it: evo_vdec_flush() and the pending-packet free
-     * both race a decode call still in flight. The old fixed 5 ms was enough
-     * while a decode call was short; a 4K AV1 frame in dav1d is not, and a
-     * .mkv seek (av_seek_frame ~0 ms) flushed dav1d under a live
-     * dav1d_send_data - SIGSEGV in dav1d_parse_obus (#94, hardware
-     * 2026-09-26). Bounded, so a wedged decode (#39) cannot hang the seek.
-     *
-     * video_decode_hold, not player_paused: a committed scrub requests the
-     * seek and then moves the FSM straight to Playing, whose entry clears
-     * player_paused before this thread even gets here - so the decode thread
-     * never parked and every seek sat out the full 2 s timeout, then flushed
-     * unsynchronized anyway. The hold belongs to the seek alone.
-     */
-    video_decode_hold = 1;
-    usleep(5000);
-    if (video_thread_running) {
-        int waited_ms = 0;
-        while (!video_decode_parked && waited_ms < 2000) {
-            usleep(1000);
-            waited_ms++;
+    /* A seek flushes the decoders, PCM ring and clocks. Wait for all three
+     * workers to acknowledge the hold, including audio-only output. Each
+     * worker marks itself busy before checking the hold again. */
+    atomic_store(&video_decode_hold, 1);
+    atomic_store(&audio_seek_hold, 1);
+    int result = -1;
+    const int64_t park_deadline = av_gettime_relative() + 2000000;
+    while (!(atomic_load(&video_decode_parked) && atomic_load(&audio_decode_parked) &&
+             atomic_load(&audio_output_parked))) {
+        if (!demux_thread_running || av_gettime_relative() >= park_deadline) {
+            pp_stage_bc("SEEK_PARK_TIMEOUT", "seek cancelled before flushing");
+            goto done;
         }
-        if (!video_decode_parked || waited_ms > 50) {
-            char d[64];
-            snprintf(d, sizeof d, "parked=%d waited_ms=%d",
-                     (int)video_decode_parked, waited_ms);
-            pp_stage_bc("SEEK_PARK", d);
-        }
+        usleep(1000);
     }
-    /* Audio too: the flush below empties the audio decoder and the PCM ring,
-     * and a decode still in flight would push sound from before the seek
-     * into the emptied ring - the sound then ran behind the picture. */
-    audio_decode_hold = 1;
-    if (audio_decode_thread_running) {
-        int waited_ms = 0;
-        while (!audio_decode_parked && waited_ms < 2000) {
-            usleep(1000);
-            waited_ms++;
-        }
-        if (!audio_decode_parked || waited_ms > 50) {
-            char d[64];
-            snprintf(d, sizeof d, "parked=%d waited_ms=%d", (int)audio_decode_parked, waited_ms);
-            pp_stage_bc("SEEK_AUDIO_PARK", d);
-        }
-    }
-
-    
-    /*
-     * Clear EOF immediately. This wakes the video and audio decoder
-     * loops while the seek and queue reset are being completed.
-     */
-    video_decode_done = 0;
-    video_decode_ready = 1;
-    dbg_read_fail = 0;
-
-packet_queue_clear(
-        &video_packet_queue
-    );
-
-    packet_queue_clear(
-        &audio_packet_queue
-    );
-
-    if (video_pending_pkt) {
-        av_packet_free(
-            &video_pending_pkt
-        );
-
-        video_pending_pkt = NULL;
-    }
-
-    if (video_video_pending_pkt) {
-        av_packet_free(
-            &video_video_pending_pkt
-        );
-
-        video_video_pending_pkt = NULL;
-    }
-
-    audio_queue_count = 0;
-    evo_audio_flush_speed();   /* Jelly5: the stretcher's leftovers too */
-    jelly5_bs_reset();         /* Jelly5: and an HDMI bitstream's buffered bursts */
-    audio_queue_read = 0;
-    audio_queue_write = 0;
-    audio_accum_pos = 0;
-
-    double decoder_seek_seconds =
-        target_seconds;
+    if (!demux_thread_running)
+        goto done;
 
     /*
      * No extra backstep. AVSEEK_FLAG_BACKWARD already lands on the keyframe at
@@ -355,7 +282,7 @@ packet_queue_clear(
 
     int64_t seek_timestamp =
         (int64_t)(
-            decoder_seek_seconds /
+            target_seconds /
             av_q2d(time_base)
         );
 #ifdef NUVIO_APP
@@ -381,7 +308,7 @@ packet_queue_clear(
     }
     const int64_t seek_t0 = av_gettime_relative();
 
-    int result =
+    result =
         av_seek_frame(
             play_fmt,
             seek_stream,
@@ -404,6 +331,13 @@ packet_queue_clear(
     }
 
     if (result >= 0) {
+        packet_queue_clear(&video_packet_queue);
+        packet_queue_clear(&audio_packet_queue);
+        av_packet_free(&video_pending_pkt);
+        av_packet_free(&video_video_pending_pkt);
+        evo_audio_reset_queue();
+        jelly5_bs_reset();
+
         /*
          * av_seek_frame() already flushes the demuxer before it repositions,
          * then sets the stream's running dts to the timestamp it landed on.
@@ -464,49 +398,16 @@ packet_queue_clear(
         else
             audio_seek_discard_until = -1.0;
 
-        audio_samples_played = 0;
-        audio_clock_shift = 0;
-        audio_samples_decoded = 0;
-
-        audio_clock_seconds = 0.0;
-        audio_pts_seconds = 0.0;
         video_clock_seconds = 0.0;
-
-        first_audio_pts_seconds = -1.0;
         first_video_pts_seconds = -1.0;
-
         video_decode_done = 0;
+        video_decode_ready = 1;
         dbg_read_fail = 0;
-
-        /*
-         * Older builds allowed the audio decoder thread to exit at
-         * EOF. Restart it if this session reached EOF before seeking.
-         */
-        if (
-            (audio_ctx || jelly5_bs_active()) &&
-            !audio_decode_thread_running
-        ) {
-            audio_decode_thread_running = 1;
-
-            evo_thread_create(
-                &audio_decode_thread,
-                audio_decode_thread_func,
-                NULL
-            );
-        }
-
-    } else {
-        audio_seek_discard_until = -1.0;
-        toast(
-            "SEEK",
-            "Decoder seek failed"
-        );
     }
 
-    prospero_seek_in_progress = 0;
-    s_seek_done_ms = now_ms();
-    video_decode_hold = 0;
-    audio_decode_hold = 0;
+done:
+    if (result < 0 && demux_thread_running)
+        toast("SEEK", "Decoder seek failed");
 
     pp_playback_notify_seek_end(
         &g_pp_pb,
@@ -523,8 +424,11 @@ packet_queue_clear(
     player_paused =
         restore_paused ? 1 : 0;
 
-    controls_last_used_ms =
-        now_ms();
+    controls_last_used_ms = now_ms();
+    s_seek_done_ms = controls_last_used_ms;
+    atomic_store(&video_decode_hold, 0);
+    atomic_store(&audio_seek_hold, 0);
+    prospero_seek_in_progress = 0;
 
     return result >= 0;
 }

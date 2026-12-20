@@ -46,12 +46,12 @@ int jelly5_bs_active(void);
 const char *jelly5_bs_name(void);
 
 /* Decode thread: a demuxed packet (pts_us = packet PTS in microseconds, or -1).
- * Waits while the buffer is full (as long as *running holds and no reset comes). */
-void jelly5_bs_feed(const uint8_t *data, int size, int64_t pts_us, volatile int *running);
+ * Waits while the buffer is full and the decode worker can still queue sound. */
+void jelly5_bs_feed(const uint8_t *data, int size, int64_t pts_us, int (*can_queue)(void));
 /* PTS (microseconds) of the first valid burst pushed since open/reset, or -1. */
 int64_t jelly5_bs_first_pts_us(void);
 /* Decode thread: a gap in the stream's timestamps, played as that much silence. */
-void jelly5_bs_gap(double seconds, volatile int *running);
+void jelly5_bs_gap(double seconds, int (*can_queue)(void));
 /* How much is buffered, in milliseconds of media. */
 int jelly5_bs_buffered_ms(void);
 /* Output thread: the next grain to write (NULL when none is ready yet), and how
@@ -63,7 +63,7 @@ const int16_t *jelly5_bs_silence(void);
 /* Seek / flush: everything buffered goes. */
 void jelly5_bs_reset(void);
 /* End of stream: emit any frames still held by the packer (e.g. E-AC-3). */
-void jelly5_bs_flush(volatile int *running);
+void jelly5_bs_flush(int (*can_queue)(void));
 
 #ifdef __cplusplus
 }

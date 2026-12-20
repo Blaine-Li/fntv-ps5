@@ -382,16 +382,17 @@ int evo_stream_io_open(const char *path,
 {
     if (!path || !out_fmt_ctx) return -1;
 
-    SIO_BC("P8_01a_SIO_ENTER", path);
+    const int is_network = strncmp(path, "http://", 7) == 0 ||
+                           strncmp(path, "https://", 8) == 0 ||
+                           strncmp(path, "ftp://", 6) == 0 ||
+                           strncmp(path, "smb://", 6) == 0;
+    SIO_BC("P8_01a_SIO_ENTER", is_network ? "network source" : "local source");
     evo_stream_io_ctx_t *ctx = (evo_stream_io_ctx_t *)evo_direct_mem_calloc(1, sizeof(evo_stream_io_ctx_t));
     if (!ctx) ctx = (evo_stream_io_ctx_t *)calloc(1, sizeof(evo_stream_io_ctx_t));
     if (!ctx) return -1;
     SIO_BC("P8_01b_SIO_CTX", "ctx alloc ok");
 
-    ctx->is_network = (strncmp(path, "http://", 7) == 0 ||
-                       strncmp(path, "https://", 8) == 0 ||
-                       strncmp(path, "ftp://", 6) == 0 ||
-                       strncmp(path, "smb://", 6) == 0);
+    ctx->is_network = is_network;
     snprintf(ctx->media_path, sizeof(ctx->media_path), "%s", path);
 
     size_t ring_size = (cfg && cfg->ring_buffer_size > 0) ? cfg->ring_buffer_size : EVO_STREAM_DEFAULT_RING_SIZE;

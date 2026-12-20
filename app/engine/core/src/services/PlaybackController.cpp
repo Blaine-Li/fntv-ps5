@@ -405,25 +405,19 @@ void PlaybackController::stopPlayback() {
         joinUnlessHung(video_thread, &s_video_exited, "video");
     }
 
-    if (audio_decode_thread_running) {
-        audio_decode_thread_running = 0;
+    if (__atomic_load_n(&audio_decode_thread_running, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&audio_decode_thread_running, 0, __ATOMIC_RELAXED);
         pthread_join(audio_decode_thread, nullptr);
     }
 
-    if (audio_thread_running) {
-        audio_thread_running = 0;
+    if (__atomic_load_n(&audio_thread_running, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&audio_thread_running, 0, __ATOMIC_RELAXED);
         pthread_join(audio_thread, nullptr);
     }
 
     packet_queue_clear(&video_packet_queue);
     packet_queue_clear(&audio_packet_queue);
     evo_demux_reset_seek();
-
-    audio_queue_count = 0;
-    evo_audio_flush_speed();   /* Jelly5: the stretcher's leftovers too */
-    audio_queue_read = 0;
-    audio_queue_write = 0;
-    audio_accum_pos = 0;
 
     if (video_pending_pkt) {
         av_packet_free(&video_pending_pkt);
@@ -515,13 +509,8 @@ void PlaybackController::stopPlayback() {
      * thread blocks on it, the demuxer blocks on the decode thread, and the
      * second file never plays at all.
      */
-    audio_samples_played = 0;
-    audio_clock_shift = 0;
-    audio_samples_decoded = 0;
-    audio_clock_seconds = 0.0;
-    audio_pts_seconds = 0.0;
+    evo_audio_reset_queue();
     video_clock_seconds = 0.0;
-    first_audio_pts_seconds = -1.0;
     first_video_pts_seconds = -1.0;
     audio_seek_discard_until = -1.0;
 
@@ -628,7 +617,7 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
      * than the return code. A probe that timed out having already identified a
      * decodable video stream costs a frame-rate estimate, not the file.
      */
-    SIO_STAGE("P8_02a_PRE_FIND_INFO", filePath.c_str());
+    SIO_STAGE("P8_02a_PRE_FIND_INFO", nullptr);
     evo_stream_io_set_deadline(m_streamIo, kProbeDeadlineSeconds);
     const int find_rc = avformat_find_stream_info(play_fmt, nullptr);
     evo_stream_io_set_deadline(m_streamIo, 0.0);
@@ -1177,11 +1166,6 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
         if (handle >= 1) {
             audio_handle = handle;
             detected_audio_rate = apar->sample_rate > 0 ? apar->sample_rate : 48000;
-            audio_queue_read = 0;
-            audio_queue_write = 0;
-            audio_queue_count = 0;
-            evo_audio_flush_speed();
-            audio_accum_pos = 0;
             prospero_audio_resampler_reset();
             evo_bt("PlaybackController: audio port bitstream %s (handle %d)", jelly5_bs_name(), handle);
         } else if (const AVCodec* aDec = avcodec_find_decoder(apar->codec_id)) {
@@ -1260,12 +1244,6 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
                     detected_audio_rate = (audio_ctx->sample_rate > 0)
                                               ? audio_ctx->sample_rate
                                               : 48000;
-
-                    audio_queue_read = 0;
-                    audio_queue_write = 0;
-                    audio_queue_count = 0;
-                    evo_audio_flush_speed();   /* Jelly5: the stretcher's leftovers too */
-                    audio_accum_pos = 0;
 
                     prospero_audio_resampler_reset();
 
@@ -1452,18 +1430,19 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
             filePath.rfind("http://", 0) == 0 || filePath.rfind("https://", 0) == 0;
         pb_prebuffer_hold = network_source ? 1 : 0;
         if (network_source)
-            SIO_STAGE("P8_03_PREBUFFER_ARM", filePath.c_str());
+            SIO_STAGE("P8_03_PREBUFFER_ARM", nullptr);
     }
 
     // Start background worker threads
     demux_thread_running = 1;
     video_thread_running = (video_stream_index >= 0) ? 1 : 0;
-    audio_decode_thread_running = (audio_ctx != nullptr || jelly5_bs_active()) ? 1 : 0;
-    audio_thread_running = (audio_handle >= 1) ? 1 : 0;
+    const bool decode_audio = audio_ctx != nullptr || jelly5_bs_active();
+    const bool output_audio = audio_handle >= 1;
+    __atomic_store_n(&audio_decode_thread_running, decode_audio, __ATOMIC_RELAXED);
+    __atomic_store_n(&audio_thread_running, output_audio, __ATOMIC_RELAXED);
 
     evo_boot_log("  pb: threads demux=1 video=%d adec=%d aout=%d",
-                 video_thread_running, audio_decode_thread_running,
-                 audio_thread_running);
+                 video_thread_running, decode_audio, output_audio);
     s_demux_exited = 0;
     if (evo_thread_create(&demux_thread, demux_thread_main, nullptr) != 0)
         s_demux_exited = 1;
@@ -1473,11 +1452,13 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
         if (evo_thread_create(&video_thread, video_thread_main, nullptr) != 0)
             s_video_exited = 1;
     }
-    if (audio_decode_thread_running) {
-        evo_thread_create(&audio_decode_thread, audio_decode_thread_func, nullptr);
+    if (decode_audio && evo_thread_create(&audio_decode_thread, audio_decode_thread_func, nullptr) != 0) {
+        __atomic_store_n(&audio_decode_thread_running, 0, __ATOMIC_RELAXED);
+        evo_bt("PlaybackController: audio decode thread could not start");
     }
-    if (audio_thread_running) {
-        evo_thread_create(&audio_thread, audio_output_thread, nullptr);
+    if (output_audio && evo_thread_create(&audio_thread, audio_output_thread, nullptr) != 0) {
+        __atomic_store_n(&audio_thread_running, 0, __ATOMIC_RELAXED);
+        evo_bt("PlaybackController: audio output thread could not start");
     }
 
     m_playbackFsm.postEvent(PlaybackEvent::Play);
@@ -1608,9 +1589,6 @@ void PlaybackController::tickScrubAutoCommit() {
 
 void PlaybackController::seekTo(double targetSeconds) {
     if (!isActive() || targetSeconds < 0.0) return;
-
-    m_resumeBaseOffset = targetSeconds;
-    resume_base_offset_seconds = targetSeconds;
 
     int64_t targetUs = evo_demux_seek_target_us(targetSeconds);
 #ifdef NUVIO_APP

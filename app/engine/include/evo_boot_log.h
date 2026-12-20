@@ -30,6 +30,8 @@ void evo_boot_log(const char *fmt, ...)
     __attribute__((format(printf, 1, 2)))
 #endif
     ;
+/* Redact a formatted line before sending it to any diagnostic output. */
+void evo_log_redact_tokens(char *line);
 /* Put everything logged so far on the USB stick and fsync it - a breadcrumb.
  * Blocks until the stick has it; the first call also opens the file. */
 void evo_boot_log_flush(void);

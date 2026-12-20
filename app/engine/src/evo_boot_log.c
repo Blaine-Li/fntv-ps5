@@ -240,9 +240,7 @@ static void nl_queue(const char *stamped, size_t m)
 }
 #endif
 
-/* Jelly5: stream and image URLs carry the session's access token; no log line
- * (console, file or the UDP log) ever shows it. */
-static void redact_tokens(char *s)
+void evo_log_redact_tokens(char *s)
 {
     static const char *const keys[] = {"api_key=", "ApiKey=", "Token=\"", "X-Emby-Token: ", "X-MediaBrowser-Token: "};
     for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
@@ -268,7 +266,7 @@ void evo_boot_log(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-    redact_tokens(line);
+    evo_log_redact_tokens(line);
 
     printf("EVO boot: %s\n", line);
     fflush(stdout);
@@ -381,6 +379,7 @@ void evo_boot_log_crash_drain(int fd)
 
 #else  /* host / payload */
 
+void evo_log_redact_tokens(char *line) { (void)line; }
 void evo_boot_log(const char *fmt, ...) { (void)fmt; }
 void evo_boot_log_flush(void) {}
 void evo_boot_log_kick(void) {}

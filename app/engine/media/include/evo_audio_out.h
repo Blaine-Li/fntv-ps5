@@ -50,8 +50,9 @@ void evo_audio_set_speed(float speed);
 float evo_audio_speed(void);
 /* Jelly5: the speed of the sound being heard now (the picture's clock follows it). */
 float evo_audio_play_speed(void);
-/* Jelly5: the queue was flushed (seek, new stream): drop the stretcher's leftovers. */
-void evo_audio_flush_speed(void);
+/* Reset queued sound and clocks after both audio workers have parked or stopped. */
+void evo_audio_reset_queue(void);
+int evo_audio_queued_blocks(void);
 extern int evo_audio_port_float;
 
 /*
@@ -79,16 +80,8 @@ extern int evo_audio_port_float;
  * main.c's start_video_playback / stop_video_playback / seek path until A8.
  * ------------------------------------------------------------------------ */
 extern int                audio_handle;
-extern int                audio_accum_pos;
-extern volatile int       audio_queue_read;
-extern volatile int       audio_queue_write;
-extern volatile int       audio_queue_count;
 extern volatile long long audio_samples_played;
-extern volatile long long audio_clock_shift;      /* samples the sound's timestamps jumped by */
-extern volatile long long audio_samples_decoded;
 extern volatile double    audio_clock_seconds;
-extern volatile double    audio_pts_seconds;
-extern double             first_audio_pts_seconds;
 extern int                detected_audio_rate;
 
 /*

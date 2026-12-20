@@ -12,6 +12,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -132,10 +133,10 @@ pthread_t    video_thread;
  * signal; the VO reconfigure it used to guard (#32) went with the CPU present
  * path in GL-4.
  */
-volatile int video_decode_parked = 1;
+atomic_int video_decode_parked = 1;
 /* Set by a seek (evo_demux.c) for as long as it needs the decoder to itself:
  * the decode thread parks and stays out of evo_vdec_* until it clears. */
-volatile int video_decode_hold = 0;
+atomic_int video_decode_hold;
 
 AVPacket *video_video_pending_pkt = NULL;
 pthread_mutex_t video_frame_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -459,7 +460,7 @@ int decode_next_video_frame(void)
         /* A seek (or pause) set player_paused and is waiting for this thread
          * to park before it flushes the decoder - get out between calls
          * rather than after up to 47 more of them. */
-        if (player_paused || video_decode_hold)
+        if (player_paused || atomic_load(&video_decode_hold))
             return 1;
         pp_frame pf;
         int recv_ret = evo_vdec_receive(g_vdec, &pf);   /* job 1 — pure decode */
@@ -625,7 +626,7 @@ int decode_next_video_frame(void)
                              (unsigned long long)st.frames_discarded_seek,
                              (double)pf.pts_us / 1000000.0,
                              video_rel, (double)audio_clock_seconds,
-                             audio_queue_count);
+                             evo_audio_queued_blocks());
                     pp_stage_bc("SEEK_SETTLE", d);
                 }
                 s_was_discarding = now_discarding;
@@ -699,15 +700,16 @@ void *video_decode_thread_func(void *arg) {
     double frame_ms = 33.333;
 
     while (video_thread_running) {
+        atomic_store(&video_decode_parked, 0);
         if (
+            atomic_load(&video_decode_hold) ||
             player_paused ||
-            video_decode_hold ||
             pb_prebuffer_hold ||
             pb_scrub_hold ||
             screen != SCREEN_PLAYER ||
             !video_decode_ready
         ) {
-            video_decode_parked = 1;
+            atomic_store(&video_decode_parked, 1);
             /* Parked: paused, off the player screen, or not ready. 1 ms was
              * 1000 pointless wakeups a second; 5 ms is still well inside a
              * frame, so nothing notices on resume. */
@@ -716,7 +718,6 @@ void *video_decode_thread_func(void *arg) {
             continue;
         }
 
-        video_decode_parked = 0;
         dbg_video_thread_alive++;
 
         /* Audio-master wait is inside decode_next_video_frame. */
@@ -724,6 +725,7 @@ void *video_decode_thread_func(void *arg) {
         usleep(playback_profile >= 2 ? 100 : 200);
     }
 
+    atomic_store(&video_decode_parked, 1);
     return NULL;
 }
 
@@ -749,5 +751,5 @@ void evo_pb_queue_depth(int *vpkts, int *apkts, int *ablocks)
 {
     if (vpkts)  *vpkts  = packet_queue_count(&video_packet_queue);
     if (apkts)  *apkts  = packet_queue_count(&audio_packet_queue);
-    if (ablocks) *ablocks = audio_queue_count;
+    if (ablocks) *ablocks = evo_audio_queued_blocks();
 }

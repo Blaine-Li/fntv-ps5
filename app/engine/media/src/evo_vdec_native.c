@@ -1061,6 +1061,29 @@ struct nat_slot {
     size_t   u_off, v_off;      /* byte offsets of U and V within data       */
 };
 
+typedef struct {
+    int trc, primaries, matrix, range;
+} video_color_info;
+
+static const video_color_info kColorUnspecified = {
+    AVCOL_TRC_UNSPECIFIED, AVCOL_PRI_UNSPECIFIED, AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED
+};
+
+/* The container's explicit values win; SPS VUI supplies what's missing.
+ * FFmpeg uses nonzero UNSPECIFIED values for the first three fields, and
+ * zero is a valid matrix coefficient (RGB). */
+static void fill_video_color(video_color_info *dst, const video_color_info *src)
+{
+    if (dst->trc == AVCOL_TRC_UNSPECIFIED || dst->trc == AVCOL_TRC_RESERVED0)
+        dst->trc = src->trc;
+    if (dst->primaries == AVCOL_PRI_UNSPECIFIED || dst->primaries == AVCOL_PRI_RESERVED0)
+        dst->primaries = src->primaries;
+    if (dst->matrix == AVCOL_SPC_UNSPECIFIED)
+        dst->matrix = src->matrix;
+    if (dst->range == AVCOL_RANGE_UNSPECIFIED)
+        dst->range = src->range;
+}
+
 struct evo_vdec_native {
     const nat_codec_desc *desc;  /* selected codec mode                */
     struct dec_slot *slot;  /* the claimed resident slot, released on close */
@@ -1082,10 +1105,7 @@ struct evo_vdec_native {
     int      first_valid_logged;
     int      first_err_logged;
     int      first_pic_err_logged;
-    int      color_trc;     /* AVColorTransferCharacteristic (demuxer or SPS VUI) */
-    int      color_primaries;
-    int      colorspace;
-    int      color_range;
+    video_color_info color;
     int      last_out_slot[2]; /* last 2 borrowed frame_mem slots handed out */
 
     /*
@@ -1963,10 +1983,7 @@ static int hevc_pps_tiles(const uint8_t *payload, int len, unsigned *cols, unsig
 
 typedef struct {
     int max_dpb;
-    int color_trc;
-    int color_primaries;
-    int colorspace;
-    int color_range;   /* 0 unspec, 1 MPEG/limited, 2 JPEG/full */
+    video_color_info color;
 } hevc_sps_info;
 
 static void hevc_skip_scaling_list(ps_bits *b)
@@ -2025,8 +2042,7 @@ static void hevc_skip_st_rps(ps_bits *b, unsigned idx, unsigned *num_delta_pocs)
  * (payload after the 2-byte NAL header). */
 static hevc_sps_info hevc_sps_parse_info(const uint8_t *payload, int len)
 {
-    hevc_sps_info info;
-    memset(&info, 0, sizeof info);
+    hevc_sps_info info = { .color = kColorUnspecified };
     ps_bits b = { payload, len, 0, 0, 0, 0 };
     ps_u(&b, 4);                                 /* vps_id */
     const unsigned max_sub = ps_u(&b, 3);        /* sps_max_sub_layers_minus1 */
@@ -2097,15 +2113,15 @@ static hevc_sps_info hevc_sps_parse_info(const uint8_t *payload, int len)
         const int full = (int)ps_u(&b, 1);       /* video_full_range_flag */
         const int cdesc = (int)ps_u(&b, 1);      /* colour_description_present */
         if (!b.err)
-            info.color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+            info.color.range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
         if (cdesc) {
             const int prim = (int)ps_u(&b, 8);
             const int trc  = (int)ps_u(&b, 8);
             const int spc  = (int)ps_u(&b, 8);
             if (!b.err) {
-                info.color_primaries = prim;
-                info.color_trc       = trc;
-                info.colorspace      = spc;
+                info.color.primaries = prim;
+                info.color.trc = trc;
+                info.color.matrix = spc;
             }
         }
     }
@@ -2116,14 +2132,7 @@ static void merge_sps_info(hevc_sps_info *dst, const hevc_sps_info *src)
 {
     if (src->max_dpb > dst->max_dpb)
         dst->max_dpb = src->max_dpb;
-    if (!dst->color_trc && src->color_trc)
-        dst->color_trc = src->color_trc;
-    if (!dst->color_primaries && src->color_primaries)
-        dst->color_primaries = src->color_primaries;
-    if (!dst->colorspace && src->colorspace)
-        dst->colorspace = src->colorspace;
-    if (!dst->color_range && src->color_range)
-        dst->color_range = src->color_range;
+    fill_video_color(&dst->color, &src->color);
 }
 
 /* Find end of the NAL starting at `nal` inside an Annex-B buffer. */
@@ -2141,8 +2150,7 @@ static int annexb_nal_end(const uint8_t *x, int n, int nal, int *next_nal)
 
 static hevc_sps_info hevc_extradata_info(const uint8_t *x, int n)
 {
-    hevc_sps_info out;
-    memset(&out, 0, sizeof out);
+    hevc_sps_info out = { .color = kColorUnspecified };
     if (!x || n < 4)
         return out;
     if (x[0] == 0 && x[1] == 0 && (x[2] == 1 || (x[2] == 0 && x[3] == 1))) {
@@ -2241,16 +2249,9 @@ static int hevc_au_check_inband(evo_vdec_native *n, const uint8_t *au, int size)
         int next_nal = -1;
         const int end = annexb_nal_end(au, size, nal, &next_nal);
         const int type = (au[nal] >> 1) & 0x3f;
-        if (type == 33 && end - nal > 2 && (!n->color_trc || !n->color_range)) {
+        if (type == 33 && end - nal > 2) {
             const hevc_sps_info s = hevc_sps_parse_info(au + nal + 2, end - nal - 2);
-            if (!n->color_trc && s.color_trc)
-                n->color_trc = s.color_trc;
-            if (!n->color_primaries && s.color_primaries)
-                n->color_primaries = s.color_primaries;
-            if (!n->colorspace && s.colorspace)
-                n->colorspace = s.colorspace;
-            if (!n->color_range && s.color_range)
-                n->color_range = s.color_range;
+            fill_video_color(&n->color, &s.color);
         } else if (type == 34 && !g_tune.tiles_hw && end - nal > 2) {
             unsigned cols = 0, rows = 0;
             if (hevc_pps_tiles(au + nal + 2, end - nal - 2, &cols, &rows)) {
@@ -2309,8 +2310,7 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
         return NULL;
     }
     evo_vdec_tiled_declined = 0;
-    hevc_sps_info sps_info;
-    memset(&sps_info, 0, sizeof sps_info);
+    hevc_sps_info sps_info = { .color = kColorUnspecified };
     if (par->codec_id == AV_CODEC_ID_HEVC) {
         unsigned cols = 0, rows = 0;
         tune_load();
@@ -2444,10 +2444,8 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
     n->frame_size = slot->frame_size;
     n->disp_w     = par->width  > 0 ? (uint32_t)par->width  : 0;
     n->disp_h     = par->height > 0 ? (uint32_t)par->height : 0;
-    n->color_trc       = par->color_trc ? (int)par->color_trc : sps_info.color_trc;
-    n->color_primaries = par->color_primaries ? (int)par->color_primaries : sps_info.color_primaries;
-    n->colorspace      = par->color_space ? (int)par->color_space : sps_info.colorspace;
-    n->color_range     = par->color_range ? (int)par->color_range : sps_info.color_range;
+    n->color = (video_color_info){ par->color_trc, par->color_primaries, par->color_space, par->color_range };
+    fill_video_color(&n->color, &sps_info.color);
     n->last_out_slot[0] = -1;
     n->last_out_slot[1] = -1;
     /* GL video path: emit NV12 straight from the decoder - the GLSL video
@@ -2597,10 +2595,10 @@ int evo_vdec_native_receive(evo_vdec_native *v, pp_frame *out)
     out->strides[1]   = (int)best->c_stride;
     out->strides[2]   = (int)best->c_stride;
     out->pts_us          = best->pts;
-    out->color_trc       = v->color_trc;
-    out->color_primaries = v->color_primaries;
-    out->colorspace      = v->colorspace;
-    out->color_range     = v->color_range;
+    out->color_trc       = v->color.trc;
+    out->color_primaries = v->color.primaries;
+    out->colorspace      = v->color.matrix;
+    out->color_range     = v->color.range;
 
     v->last_out_slot[1] = v->last_out_slot[0];
     v->last_out_slot[0] = best->borrowed ? best->pool_slot : -1;

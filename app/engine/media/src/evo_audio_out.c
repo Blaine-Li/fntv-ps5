@@ -13,6 +13,7 @@
 #include "evo_vr_audio.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <string.h>
 #include <unistd.h>
@@ -82,9 +83,13 @@ long long now_ms(void);
  * ------------------------------------------------------------------------ */
 int audio_handle = -1;
 static evo_pcm_t audio_accum[2048 * EVO_AUDIO_MAX_CH];
-int audio_accum_pos = 0;
+static int audio_accum_pos;
 
 static evo_pcm_t audio_queue[AUDIO_QUEUE_BLOCKS][AUDIO_BLOCK_SAMPLES * EVO_AUDIO_MAX_CH];
+/* One producer and one consumer each own their index. Publishing the count
+ * releases the written samples or the space the consumer has finished using. */
+static int audio_queue_read, audio_queue_write;
+static atomic_int audio_queue_count;
 /* Jelly5: playback speed. The queue holds the sound at normal speed; the output
  * thread time-stretches it as it plays (jelly5_tempo), so a new speed is heard
  * within a block, not after the queue's seconds. The media clock moves on by the
@@ -92,10 +97,10 @@ static evo_pcm_t audio_queue[AUDIO_QUEUE_BLOCKS][AUDIO_BLOCK_SAMPLES * EVO_AUDIO
  * that is playing (evo_audio_play_speed). */
 static volatile float s_speed = 1.0f;
 static volatile float s_play_speed = 1.0f;
-static volatile int s_align_pending = 0;
-static volatile int s_tempo_flush;
-static volatile int s_dsp_reset;
-static volatile int s_frac_reset;
+static atomic_int s_align_pending;
+static int s_tempo_flush;
+static int s_dsp_reset;
+static int s_frac_reset;
 void evo_audio_set_speed(float speed)
 {
     if (jelly5_bs_active()) {   /* an HDMI bitstream plays as it is: the receiver decodes it */
@@ -106,11 +111,7 @@ void evo_audio_set_speed(float speed)
 }
 float evo_audio_speed(void) { return jelly5_bs_active() ? 1.0f : s_speed; }
 float evo_audio_play_speed(void) { return s_play_speed; }
-void evo_audio_flush_speed(void) { s_tempo_flush = 1; s_dsp_reset = 1; s_frac_reset = 1; }
 int evo_audio_port_float = 1;
-volatile int audio_queue_read = 0;
-volatile int audio_queue_write = 0;
-volatile int audio_queue_count = 0;
 volatile long long audio_samples_played = 0;
 /*
  * The sound's clock follows the sound's timestamps across a gap.
@@ -124,11 +125,25 @@ volatile long long audio_samples_played = 0;
  * stays with it. Set by the decode thread, read by the output thread; reset with
  * the count at open and seek.
  */
-volatile long long audio_clock_shift = 0;
-volatile long long audio_samples_decoded = 0;
+static atomic_llong audio_clock_shift;
 volatile double audio_clock_seconds = 0.0;
-volatile double audio_pts_seconds = 0.0;
-double first_audio_pts_seconds = -1.0;
+static double first_audio_pts_seconds = -1.0;
+
+int evo_audio_queued_blocks(void) { return atomic_load(&audio_queue_count); }
+
+void evo_audio_reset_queue(void)
+{
+    audio_queue_read = 0;
+    audio_queue_write = 0;
+    atomic_store(&audio_queue_count, 0);
+    audio_accum_pos = 0;
+    s_tempo_flush = s_dsp_reset = s_frac_reset = 1;
+    audio_samples_played = 0;
+    atomic_store(&audio_clock_shift, 0);
+    audio_clock_seconds = 0.0;
+    first_audio_pts_seconds = -1.0;
+    atomic_store(&s_align_pending, 0);
+}
 /* Set by the resume path (PlaybackController::open): that seek lands on the
  * keyframe before the saved position, not on it, and nothing drops the run-up
  * the way the in-place seek's gates do. The audio clock counts from the first
@@ -162,30 +177,25 @@ volatile int audio_thread_running = 0;
 pthread_t audio_thread;
 
 volatile int audio_decode_thread_running = 0;
-/* A seek's handshake, as video_decode_hold/parked (evo_playback.c): the demux
- * thread flushes the audio decoder and empties the PCM ring only once this
- * thread is out of them. Without it, a decode in flight pushed audio from
- * before the seek after the ring was emptied, and the sound ran late. */
-volatile int audio_decode_hold = 0;
-volatile int audio_decode_parked = 1;
+/* A seek owns the PCM ring and audio clocks only once both workers are out. */
+atomic_int audio_seek_hold;
+atomic_int audio_decode_parked = 1;
+atomic_int audio_output_parked = 1;
 pthread_t audio_decode_thread;
 
+static int audio_decode_can_queue(void)
+{
+    return __atomic_load_n(&audio_decode_thread_running, __ATOMIC_RELAXED) &&
+           !atomic_load(&audio_seek_hold);
+}
 
-static void audio_queue_push(evo_pcm_t *buf) {
-    int spins = 0;
-    /* Wait for space instead of dropping — drops cause choppy audio on UHD */
-    while (audio_queue_count >= AUDIO_QUEUE_BLOCKS &&
-           audio_decode_thread_running && !audio_decode_hold && spins < 200) {
-        usleep(500);
-        spins++;
-    }
-    if (audio_queue_count >= AUDIO_QUEUE_BLOCKS || audio_decode_hold)
-        return;
-
+static void audio_queue_push(const evo_pcm_t *buf)
+{
+    /* The producer already waited for room before completing this block. */
     memcpy(audio_queue[audio_queue_write], buf,
            (size_t)AUDIO_BLOCK_SAMPLES * evo_audio_channels * sizeof(evo_pcm_t));
     audio_queue_write = (audio_queue_write + 1) % AUDIO_QUEUE_BLOCKS;
-    audio_queue_count++;
+    atomic_fetch_add(&audio_queue_count, 1);
 }
 
 /* Jelly5: the next block to play, and how many media samples it covers (*media);
@@ -212,16 +222,16 @@ static const evo_pcm_t *next_output_block(double *media)
     const float sp = s_speed;
     if (sp == 1.0f && fifo_len == 0) {
         tempo_on = 0;
-        if (audio_queue_count <= 0)
+        if (evo_audio_queued_blocks() == 0)
             return NULL;
         memcpy(out, audio_queue[audio_queue_read], block_bytes);
         audio_queue_read = (audio_queue_read + 1) % AUDIO_QUEUE_BLOCKS;
-        audio_queue_count--;
+        atomic_fetch_sub(&audio_queue_count, 1);
         *media = AUDIO_BLOCK_SAMPLES;
         s_play_speed = 1.0f;
         return out;
     }
-    while (fifo_len < AUDIO_BLOCK_SAMPLES && audio_queue_count > 0) {
+    while (fifo_len < AUDIO_BLOCK_SAMPLES && evo_audio_queued_blocks() > 0) {
         const evo_pcm_t *src = audio_queue[audio_queue_read];
         int n = AUDIO_BLOCK_SAMPLES;
         if (sp != 1.0f) {
@@ -242,7 +252,7 @@ static const evo_pcm_t *next_output_block(double *media)
         fifo_len += n;
         fifo_media += AUDIO_BLOCK_SAMPLES;
         audio_queue_read = (audio_queue_read + 1) % AUDIO_QUEUE_BLOCKS;
-        audio_queue_count--;
+        atomic_fetch_sub(&audio_queue_count, 1);
     }
     if (fifo_len < AUDIO_BLOCK_SAMPLES)
         return NULL;
@@ -267,7 +277,20 @@ void *audio_output_thread(void *arg) {
      */
     double video_rel_at_wait = -1.0;
     int    video_stuck_iters = 0;
-    while (audio_thread_running) {
+    while (__atomic_load_n(&audio_thread_running, __ATOMIC_RELAXED)) {
+        /* Mark busy before sampling the hold so the seeker can trust a
+         * parked worker to check the hold again before touching the queue. */
+        atomic_store(&audio_output_parked, 0);
+        if (atomic_load(&audio_seek_hold)) {
+            atomic_store(&audio_output_parked, 1);
+            video_rel_at_wait = -1.0;
+            video_stuck_iters = 0;
+            if (jelly5_bs_active() && audio_handle >= 1)
+                sceAudioOutOutput(audio_handle, jelly5_bs_silence());
+            else
+                usleep(1000);
+            continue;
+        }
         /*
          * Hold output while a seek is still discarding video.
          *
@@ -371,7 +394,7 @@ void *audio_output_thread(void *arg) {
              * priming, and dropped dependent E-AC-3 frames). */
             const int bs = jelly5_bs_active();
             const int64_t bs_first_us = bs ? jelly5_bs_first_pts_us() : -1;
-            if (s_align_pending && first_video_pts_seconds >= 0.0 &&
+            if (atomic_load(&s_align_pending) && first_video_pts_seconds >= 0.0 &&
                 (bs_first_us >= 0 || first_audio_pts_seconds >= 0.0)) {
                 const double a0 = bs_first_us >= 0 ? (double)bs_first_us / 1000000.0
                                                    : first_audio_pts_seconds;
@@ -389,10 +412,10 @@ void *audio_output_thread(void *arg) {
                     continue;
                 }
                 if (skew > 0.015 && skew < 5.0)
-                    audio_clock_shift += (long long)((video_rel < skew ? video_rel : skew) * 48000.0);
+                    atomic_fetch_add(&audio_clock_shift, (long long)((video_rel < skew ? video_rel : skew) * 48000.0));
                 else if (skew < -0.015 && skew > -5.0)
-                    audio_clock_shift += (long long)(skew * 48000.0);
-                s_align_pending = 0;
+                    atomic_fetch_add(&audio_clock_shift, (long long)(skew * 48000.0));
+                atomic_store(&s_align_pending, 0);
                 if (fabs(skew) > 0.015)
                     evo_bt("%s: sync a=%.3f v=%.3f skew=%+.3f s vrel=%.3f",
                            bs ? jelly5_bs_name() : "pcm", a0, first_video_pts_seconds, skew, video_rel);
@@ -407,7 +430,7 @@ void *audio_output_thread(void *arg) {
                 if (grain) {
                     sceAudioOutOutput(audio_handle, grain);
                     audio_samples_played += jelly5_bs_media_samples();
-                    audio_clock_seconds = (double)(audio_samples_played + audio_clock_shift) / 48000.0;
+                    audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
                 } else {
                     sceAudioOutOutput(audio_handle, jelly5_bs_silence());
                 }
@@ -449,7 +472,7 @@ void *audio_output_thread(void *arg) {
                     frac = adv - (double)whole;
                     audio_samples_played += whole;
                 }
-                audio_clock_seconds = (double)(audio_samples_played + audio_clock_shift) / 48000.0;
+                audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
             } else {
                 /*
                  * Soft underrun: silence without advancing media clock.
@@ -463,6 +486,7 @@ void *audio_output_thread(void *arg) {
             usleep(200);
         }
     }
+    atomic_store(&audio_output_parked, 1);
     return NULL;
 }
 
@@ -651,7 +675,7 @@ static void mix_audio_frame_to_queue(
          * iteration, which also stopped the compiler vectorising it. Copy in
          * runs instead and check the flag once per run.
          */
-        while (index < converted && audio_decode_thread_running && !audio_decode_hold) {
+        while (index < converted && audio_decode_can_queue()) {
             int run = converted - index;
             const int space = AUDIO_BLOCK_SAMPLES - audio_accum_pos;
             if (run > space)
@@ -662,19 +686,13 @@ static void mix_audio_frame_to_queue(
                    (size_t)run * (size_t)ch * sizeof(evo_pcm_t));
 
             audio_accum_pos += run;
-            audio_samples_decoded += run;
             index += run;
 
             if (audio_accum_pos >= AUDIO_BLOCK_SAMPLES) {
-                while (
-                    audio_decode_thread_running && !audio_decode_hold &&
-                    audio_queue_count >=
-                        AUDIO_QUEUE_BLOCKS - 2
-                ) {
+                while (audio_decode_can_queue() && evo_audio_queued_blocks() >= AUDIO_QUEUE_BLOCKS - 2)
                     usleep(1000);
-                }
 
-                if (!audio_decode_thread_running || audio_decode_hold) {
+                if (!audio_decode_can_queue()) {
                     break;
                 }
 
@@ -710,10 +728,11 @@ static void track_audio_pts_jump(double p, int reset, int apply_shift)
                 s_gap_typ = d;   /* the smallest step seen: one packet */
         } else if (s_gap_typ > 0.0 && fabs(d) < 120.0 && fabs(d - s_gap_typ) > 0.3) {
             const double gap = d - s_gap_typ;
-            audio_clock_shift += (long long)(gap * 48000.0);
+            const long long shift = (long long)(gap * 48000.0);
+            const long long new_shift = atomic_fetch_add(&audio_clock_shift, shift) + shift;
             evo_bt("nuvio: utc=%lld sound timestamps jump %+.2f s (at sound %.1f s) - the clock moves with them; "
                    "shift now %+.2f s", (long long)time(NULL), gap, p,
-                   (double)audio_clock_shift / 48000.0);
+                   (double)new_shift / 48000.0);
         }
     }
     s_gap_last = p;
@@ -721,11 +740,10 @@ static void track_audio_pts_jump(double p, int reset, int apply_shift)
 
 static void note_first_audio_pts(double pts_s)
 {
-    audio_pts_seconds = pts_s;
-    if (first_audio_pts_seconds < 0.0) {
+    if (first_audio_pts_seconds < 0.0 && pts_s >= 0.0) {
         first_audio_pts_seconds = pts_s;
-        audio_clock_shift = 0;
-        s_align_pending = 1;
+        atomic_store(&audio_clock_shift, 0);
+        atomic_store(&s_align_pending, 1);
         anchor_resume_base();
     }
 }
@@ -735,13 +753,13 @@ void *audio_decode_thread_func(void *arg) {
     if (!af) return NULL;
     int bs_eof_flushed = 0;
 
-    while (audio_decode_thread_running) {
-        if (audio_decode_hold) {   /* a seek is flushing: stay out until it is done */
-            audio_decode_parked = 1;
+    while (__atomic_load_n(&audio_decode_thread_running, __ATOMIC_RELAXED)) {
+        atomic_store(&audio_decode_parked, 0);
+        if (atomic_load(&audio_seek_hold)) {
+            atomic_store(&audio_decode_parked, 1);
             usleep(1000);
             continue;
         }
-        audio_decode_parked = 0;
         /*
          * pb_prebuffer_hold parks audio alongside video at open. It has to be
          * both or neither: audio is the master clock, so letting it run while
@@ -754,16 +772,16 @@ void *audio_decode_thread_func(void *arg) {
             continue;
         }
 
-        while (audio_decode_thread_running && !audio_decode_hold && audio_queue_count > 10) {
+        while (audio_decode_can_queue() && evo_audio_queued_blocks() > 10) {
             usleep(1000);
         }
         /* Jelly5: an HDMI bitstream keeps about as little ahead as the PCM queue does. */
-        while (audio_decode_thread_running && !audio_decode_hold && jelly5_bs_active() &&
+        while (audio_decode_can_queue() && jelly5_bs_active() &&
                jelly5_bs_buffered_ms() > 400 && !pb_prebuffer_hold && !pb_scrub_hold) {
             usleep(1000);
         }
 
-        if (audio_decode_hold)
+        if (!audio_decode_can_queue())
             continue;   /* parks at the top */
         AVPacket *pkt = packet_queue_pop(&audio_packet_queue);
         if (pkt && audio_seek_discard_until >= 0.0) {
@@ -822,7 +840,7 @@ void *audio_decode_thread_func(void *arg) {
         }
         if (!pkt) {
             if (jelly5_bs_active() && video_decode_done && !bs_eof_flushed) {
-                jelly5_bs_flush(&audio_decode_thread_running);
+                jelly5_bs_flush(audio_decode_can_queue);
                 bs_eof_flushed = 1;
             }
             /*
@@ -855,19 +873,20 @@ void *audio_decode_thread_func(void *arg) {
                     s_next = -1.0;   /* a new start (open, seek) */
                 const double gap = s_next >= 0.0 ? p - s_next : 0.0;
                 if (s_next >= 0.0 && gap > 0.02 && gap < 5.0) {
-                    jelly5_bs_gap(gap, &audio_decode_thread_running);
+                    jelly5_bs_gap(gap, audio_decode_can_queue);
                     track_audio_pts_jump(p, is_first, 0);
                 } else if (s_next >= 0.0 && fabs(gap) < 120.0 && (gap >= 5.0 || gap < -0.3)) {
-                    audio_clock_shift += (long long)(gap * 48000.0);
+                    const long long shift = (long long)(gap * 48000.0);
+                    const long long new_shift = atomic_fetch_add(&audio_clock_shift, shift) + shift;
                     track_audio_pts_jump(p, is_first, 0);
                     evo_bt("bitstream: timestamps jump %+.2f s (at %.1f s) - shift now %+.2f s",
-                           gap, p, (double)audio_clock_shift / 48000.0);
+                           gap, p, (double)new_shift / 48000.0);
                 } else {
                     track_audio_pts_jump(p, is_first, s_next < 0.0);
                 }
                 s_next = pkt->duration > 0 ? p + pkt->duration * av_q2d(tb) : -1.0;
             }
-            jelly5_bs_feed(pkt->data, pkt->size, pkt_pts_us, &audio_decode_thread_running);
+            jelly5_bs_feed(pkt->data, pkt->size, pkt_pts_us, audio_decode_can_queue);
             av_packet_free(&pkt);
             continue;
         }
@@ -876,7 +895,7 @@ void *audio_decode_thread_func(void *arg) {
             const double p = pkt->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
             const int is_first = first_audio_pts_seconds < 0.0;
             if (is_first)
-                audio_clock_shift = 0;
+                atomic_store(&audio_clock_shift, 0);
             track_audio_pts_jump(p, is_first, 1);
         }
 
@@ -922,7 +941,8 @@ void *audio_decode_thread_func(void *arg) {
         }
 
         if (!handled_natively && audio_ctx && avcodec_send_packet(audio_ctx, pkt) == 0) {
-            while (audio_decode_thread_running && avcodec_receive_frame(audio_ctx, af) == 0) {
+            while (__atomic_load_n(&audio_decode_thread_running, __ATOMIC_RELAXED) &&
+                   avcodec_receive_frame(audio_ctx, af) == 0) {
                 if (af->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0)
                     note_first_audio_pts(af->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base));
 
@@ -934,7 +954,7 @@ void *audio_decode_thread_func(void *arg) {
         av_packet_free(&pkt);
     }
 
-    audio_decode_parked = 1;
+    atomic_store(&audio_decode_parked, 1);
     av_frame_free(&af);
     return NULL;
 }
