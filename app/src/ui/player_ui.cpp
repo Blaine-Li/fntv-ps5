@@ -1322,7 +1322,7 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
     const float by = H - 128, bh = 60;
     auto button_label = [&](Button b) -> std::string {
         switch (b) {
-        case Button::PlayPause: return st.paused ? T("Spill av") : "Pause";
+        case Button::PlayPause: return st.paused ? T("Spill av") : T("Pause");
         case Button::Episodes: return T("Episoder");
         case Button::Chapters: return T("Kapitler");
         case Button::Speed: return speed_label();
@@ -1355,7 +1355,7 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
     for (size_t i = 0; i < bs.size(); i++) {
         std::string label;
         switch (bs[i]) {
-        case Button::PlayPause: label = st.paused ? T("Spill av") : "Pause"; break;
+        case Button::PlayPause: label = st.paused ? T("Spill av") : T("Pause"); break;
         case Button::Episodes: label = T("Episoder"); break;
         case Button::Chapters: label = T("Kapitler"); break;
         case Button::Speed: label = speed_label(); break;

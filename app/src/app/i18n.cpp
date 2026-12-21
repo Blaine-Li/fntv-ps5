@@ -399,6 +399,8 @@ const std::unordered_map<std::string, const char *> &english_table()
         {"Automatisk (etter kilde)", "Automatic (match source)"},
         {"standard", "default"},
         {"Begrenset (standard)", "Limited (default)"},
+        {"Pause", "Pause"},
+        {"Info", "Info"},
     };
     return t;
 }

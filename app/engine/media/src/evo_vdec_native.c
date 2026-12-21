@@ -678,13 +678,14 @@ static struct {
     int optprog;      /* -1 = default (1) */
     int depth;        /* 0 = default */
     int dpb;          /* 0 = auto */
-    int tiles_hw;     /* 1 = let tiled HEVC try the hardware decoder */
+    int tiles_hw;     /* 1 = let tiled HEVC try the hardware decoder (default) */
 } g_tune;
 
 static void tune_load(void)
 {
     memset(&g_tune, 0, sizeof g_tune);
     g_tune.optprog = -1;
+    g_tune.tiles_hw = 1;
     if (!nuvio_vdec_conf[0])
         return;
     char buf[512];
@@ -876,6 +877,145 @@ static void probe_slot(nat_codec c, int w, int h, int required, unsigned sm)
     slot_teardown(s);
 }
 
+/*
+ * Room for a 4K slot that can't get its memory.
+ * Adapted from Emby5 83839fa - Copyright (C) 2026 bornaradusin,
+ * https://github.com/bornaradusin/Emby5, GPL-3.0-or-later.
+ *
+ * The resident decoders stay up between files, each at its boot size, so a
+ * 4K picture that needs its slot grown competes with the others for direct
+ * memory: with four 1080p decoders resident (~963 MB idle), a 4K HEVC Main10
+ * frame pool at depth 4 was refused (0x80020023, out of memory) and fell back
+ * to depth 1 (~49 ms/frame instead of ~2.6 ms/frame). Evict idle slots first
+ * when depth 4 fails for memory, retry depth 4, and bring them back at close.
+ *
+ * In Jelly5 only the playback controller opens and closes decoders, one
+ * stream at a time, which this relies on: slot_teardown clears a slot's
+ * claim while it goes down, and open checks `owned` before it sets it.
+ */
+static unsigned char    g_evicted[NAT_CODEC_COUNT];
+static struct dec_slot *g_evict_owner;   /* the grown slot the eviction is for */
+static pthread_mutex_t  g_evict_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int evict_idle_slots(const struct dec_slot *keep)
+{
+    int n = 0;
+    pthread_mutex_lock(&g_evict_lock);
+    for (int i = 0; i < NAT_CODEC_COUNT; i++) {
+        struct dec_slot *s = &g_dec[i];
+        int idle = 0;
+        if (s == keep || !s->ready || g_evicted[i])
+            continue;
+        if (!__atomic_compare_exchange_n((int *)&s->owned, &idle, 1, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            continue;
+        note("EVO vdec native: %s idle slot %ux%u taken down for room", g_codec[i].tag,
+             s->max_w, s->max_h);
+        slot_teardown(s);
+        s->owned = 1;
+        g_evicted[i] = 1;
+        n++;
+    }
+    if (n > 0)
+        g_evict_owner = (struct dec_slot *)keep;
+    pthread_mutex_unlock(&g_evict_lock);
+    return n;
+}
+
+static void restore_evicted_slots(const struct dec_slot *own)
+{
+    pthread_mutex_lock(&g_evict_lock);
+    if (g_evict_owner && g_evict_owner != own) {
+        pthread_mutex_unlock(&g_evict_lock);
+        return;
+    }
+    g_evict_owner = NULL;
+    for (int i = 0; i < NAT_CODEC_COUNT; i++) {
+        struct dec_slot *s = &g_dec[i];
+        const char *stage = "?";
+        if (!g_evicted[i])
+            continue;
+        if (s->boot_w > 0 && s->boot_h > 0 &&
+            slot_bringup(s, &g_codec[i], (int)s->boot_w, (int)s->boot_h, &stage) == 0) {
+            s->ready = 1;
+            g_evicted[i] = 0;
+            s->owned = 0;
+            note("EVO vdec native: %s slot back at %ux%u", g_codec[i].tag, s->boot_w, s->boot_h);
+        } else {
+            note("EVO vdec native: %s slot not back, built at its next open (failed at [%s])",
+                 g_codec[i].tag, stage);
+            slot_teardown(s);
+            s->owned = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_evict_lock);
+}
+
+static void slot_mark_down(struct dec_slot *s, int idx)
+{
+    slot_teardown(s);
+    pthread_mutex_lock(&g_evict_lock);
+    g_evicted[idx] = 1;
+    s->owned = 1;
+    pthread_mutex_unlock(&g_evict_lock);
+    note("EVO vdec native: %s slot could not come back - built at its next open", g_codec[idx].tag);
+}
+
+static int bringup_for_stream(struct dec_slot *slot, const nat_codec_desc *d,
+                              int w, int h, int deepen, int want_dpb,
+                              int *evicted_here, const char **stage)
+{
+    int try_dpb = want_dpb;
+    for (int dpb_pass = 0; dpb_pass < (want_dpb > 0 ? 2 : 1); dpb_pass++) {
+        s_depth_override = deepen ? DECODE_INPUT_QUEUE_DEPTH : 0;
+        s_dpb_override = try_dpb;
+        *stage = "?";
+        int rc = slot_bringup(slot, d, w, h, stage);
+        if (rc != 0 && !*evicted_here) {
+            const int for_memory = (unsigned)rc == 0x80020023u ||
+                                   (rc != -1 && (!strncmp(*stage, "alloc(", 6) ||
+                                                 !strcmp(*stage, "MapNamedFlexibleMemory")));
+            if (for_memory && (*evicted_here = evict_idle_slots(slot)) > 0) {
+                note("EVO vdec native: %s %dx%d (depth %d, dpb %d) failed at [%s] rc=0x%08x - retrying with idle slots down",
+                     d->tag, w, h, deepen ? (int)DECODE_INPUT_QUEUE_DEPTH : d->pipeline_depth,
+                     try_dpb, *stage, (unsigned)rc);
+                slot_teardown(slot);
+                s_depth_override = deepen ? DECODE_INPUT_QUEUE_DEPTH : 0;
+                s_dpb_override = try_dpb;
+                *stage = "?";
+                rc = slot_bringup(slot, d, w, h, stage);
+            }
+        }
+        if (rc != 0 && deepen) {
+            note("EVO vdec native: %s %dx%d at depth %d (dpb %d) failed at [%s] rc=0x%08x - retrying at depth %d",
+                 d->tag, w, h, (int)DECODE_INPUT_QUEUE_DEPTH, try_dpb, *stage, (unsigned)rc, d->pipeline_depth);
+            slot_teardown(slot);
+            s_depth_override = 0;
+            s_dpb_override = try_dpb;
+            *stage = "?";
+            rc = slot_bringup(slot, d, w, h, stage);
+        }
+        if (rc == 0) {
+            s_depth_override = 0;
+            s_dpb_override = 0;
+            return 0;
+        }
+        if (dpb_pass == 0 && want_dpb > 0) {
+            note("EVO vdec native: %s %dx%d at dpb %d failed at [%s] rc=0x%08x - retrying auto dpb",
+                 d->tag, w, h, want_dpb, *stage, (unsigned)rc);
+            slot_teardown(slot);
+            try_dpb = 0;
+        } else {
+            s_depth_override = 0;
+            s_dpb_override = 0;
+            return rc;
+        }
+    }
+    s_depth_override = 0;
+    s_dpb_override = 0;
+    return -1;
+}
+
 int evo_vdec_native_probe(void)
 {
     if (g_boot_tried)
@@ -979,7 +1119,10 @@ int evo_vdec_native_supports(int codec_id, int profile, int bit_depth,
     if (!d)
         return 0;
     const struct dec_slot *s = &g_dec[d->idx];
-    if (!s->ready)
+    pthread_mutex_lock(&g_evict_lock);
+    const int down = g_evicted[d->idx], held = g_evict_owner != NULL;
+    pthread_mutex_unlock(&g_evict_lock);
+    if (!s->ready && (!down || held))
         return 0;
     if (bit_depth > 10)
         return 0;
@@ -2333,6 +2476,14 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
     }
 
     struct dec_slot *slot = &g_dec[d->idx];
+    int was_down = 0, evicted_here = 0;
+    pthread_mutex_lock(&g_evict_lock);
+    if (g_evicted[d->idx] && !g_evict_owner) {
+        was_down = 1;
+        slot->owned = 0;
+        note("EVO vdec native: %s slot was down - building it for this stream", d->tag);
+    }
+    pthread_mutex_unlock(&g_evict_lock);
     if (slot->owned) {
         note("EVO vdec native: %s slot already in use -> FFmpeg", d->tag);
         return NULL;
@@ -2347,6 +2498,10 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
     h = roundup16(h);
     if ((uint32_t)((w + 63) & ~63) <= cap_w) w = (w + 63) & ~63;
     if ((uint32_t)((h + 63) & ~63) <= cap_h) h = (h + 63) & ~63;
+    if (was_down) {
+        if ((uint32_t)w < slot->boot_w) w = (int)(slot->boot_w < cap_w ? slot->boot_w : cap_w);
+        if ((uint32_t)h < slot->boot_h) h = (int)(slot->boot_h < cap_h ? slot->boot_h : cap_h);
+    }
 
     /*
      * On-demand grow, every codec (Phase 2). The slot was brought up at
@@ -2390,52 +2545,65 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
          */
         const int deepen = d->pipeline_depth < DECODE_INPUT_QUEUE_DEPTH &&
                            (w > 1920 || h > 1088);
-        s_depth_override = deepen ? DECODE_INPUT_QUEUE_DEPTH : 0;
-        s_dpb_override = want_dpb;
-        int rc = slot_bringup(slot, d, w, h, &stage);
-        if (rc != 0 && deepen) {
-            note("EVO vdec native: %s %dx%d at depth %d (dpb %d) failed at [%s] rc=0x%08x - retrying at depth %d",
-                 d->tag, w, h, (int)DECODE_INPUT_QUEUE_DEPTH, want_dpb, stage, (unsigned)rc, d->pipeline_depth);
-            slot_teardown(slot);
-            s_depth_override = 0;
-            stage = "?";
-            rc = slot_bringup(slot, d, w, h, &stage);
-        }
-        if (rc != 0 && want_dpb > 0) {
-            note("EVO vdec native: %s %dx%d at dpb %d failed at [%s] rc=0x%08x - retrying auto dpb",
-                 d->tag, w, h, want_dpb, stage, (unsigned)rc);
-            slot_teardown(slot);
-            s_dpb_override = 0;
-            s_depth_override = deepen ? DECODE_INPUT_QUEUE_DEPTH : 0;
-            stage = "?";
-            rc = slot_bringup(slot, d, w, h, &stage);
-            if (rc != 0 && deepen) {
-                slot_teardown(slot);
-                s_depth_override = 0;
-                stage = "?";
-                rc = slot_bringup(slot, d, w, h, &stage);
-            }
-        }
-        s_depth_override = 0;
-        s_dpb_override = 0;
+        int rc = bringup_for_stream(slot, d, w, h, deepen, want_dpb, &evicted_here, &stage);
         if (rc == 0) {
             slot->ready = 1;
-            note("EVO vdec native: on-demand resize %s to %dx%d (dpb=%d) OK",
-                 d->tag, w, h, (int)slot->cfg.max_dpb_frames);
+            if (was_down) {
+                pthread_mutex_lock(&g_evict_lock);
+                g_evicted[d->idx] = 0;
+                pthread_mutex_unlock(&g_evict_lock);
+            }
+            note("EVO vdec native: on-demand resize %s to %dx%d (dpb=%d, depth=%u) OK",
+                 d->tag, w, h, (int)slot->cfg.max_dpb_frames, (unsigned)slot->cfg.pipeline_depth);
         } else {
             note("EVO vdec native: on-demand resize %s to %dx%d FAILED at [%s] rc=0x%08x - restoring %ux%u",
                  d->tag, w, h, stage, (unsigned)rc, old_w, old_h);
             slot_teardown(slot);
             stage = "?";
-            if (slot_bringup(slot, d, (int)old_w, (int)old_h, &stage) == 0)
+            if (old_w == 0 || old_h == 0) {
+                old_w = slot->boot_w;
+                old_h = slot->boot_h;
+            }
+            if (old_w > 0 && old_h > 0 && slot_bringup(slot, d, (int)old_w, (int)old_h, &stage) == 0) {
                 slot->ready = 1;
+                if (was_down) {
+                    pthread_mutex_lock(&g_evict_lock);
+                    g_evicted[d->idx] = 0;
+                    pthread_mutex_unlock(&g_evict_lock);
+                }
+            } else {
+                slot_mark_down(slot, d->idx);
+            }
+            if (evicted_here)
+                restore_evicted_slots(slot);
             return NULL;
         }
     }
 
-    evo_vdec_native *n = (evo_vdec_native *)calloc(1, sizeof *n);
-    if (!n)
+    if (!slot->ready || !slot->decoder) {
+        note("EVO vdec native: %s slot has no decoder -> FFmpeg", d->tag);
+        if (was_down && !slot->ready)
+            slot_mark_down(slot, d->idx);
+        if (evicted_here)
+            restore_evicted_slots(slot);
         return NULL;
+    }
+    evo_vdec_native *n = (evo_vdec_native *)calloc(1, sizeof *n);
+    if (!n) {
+        if (slot->boot_w > 0 && slot->boot_h > 0 &&
+            (slot->max_w > slot->boot_w || slot->max_h > slot->boot_h ||
+             slot->cfg.max_dpb_frames != slot->boot_dpb)) {
+            const char *stage = "?";
+            slot_teardown(slot);
+            if (slot_bringup(slot, d, (int)slot->boot_w, (int)slot->boot_h, &stage) == 0)
+                slot->ready = 1;
+            else
+                slot_mark_down(slot, d->idx);
+        }
+        if (evicted_here)
+            restore_evicted_slots(slot);
+        return NULL;
+    }
     n->desc       = d;
     n->slot       = slot;
     n->dec        = slot->decoder;
@@ -2712,7 +2880,7 @@ void evo_vdec_native_close(evo_vdec_native *v)
             } else {
                 note("EVO vdec native: %s restore to boot size FAILED at [%s] rc=0x%08x",
                      v->desc->tag, stage, (unsigned)rc);
-                slot_teardown(slot);
+                slot_mark_down(slot, v->desc->idx);
             }
             (void)sceKernelAvailableFlexibleMemorySize(&flex_after);
             note("EVO vdec native: flex after %s returned to boot size = %zuMB",
@@ -2724,7 +2892,13 @@ void evo_vdec_native_close(evo_vdec_native *v)
                 nwd_leave(wd);
             }
         }
-        slot->owned = 0;          /* the next opener may have it */
+        pthread_mutex_lock(&g_evict_lock);
+        if (!g_evicted[v->desc->idx])
+            slot->owned = 0;      /* the next opener may have it (one down stays claimed) */
+        const int mine = g_evict_owner == slot;
+        pthread_mutex_unlock(&g_evict_lock);
+        if (mine)
+            restore_evicted_slots(slot);
     }
 
     if (v->bsf)

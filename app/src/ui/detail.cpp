@@ -825,7 +825,7 @@ void Detail::draw_top(float y0, float dt)
         if (bs[i] == ShuffleButton)
             w = gfx::text_width(T("Tilfeldig"), st) + 64;
         if (bs[i] == TrailerButton)
-            w = gfx::text_width("Trailer", st) + 64;
+            w = gfx::text_width(T("Trailer"), st) + 64;
         if (bs[i] == PlayButton)
             w = 40 + 30 + 14 + gfx::text_width(label, st) +
                 (pct >= 0 ? 14 + 90 + (sub.empty() ? 0 : 14 + gfx::text_width(sub, {gfx::Medium, 24})) : 0) + 40;
@@ -865,7 +865,7 @@ void Detail::draw_top(float y0, float dt)
         } else if (bs[i] == ShuffleButton) {
             gfx::text(r.x + r.w / 2, cy + 9, T("Tilfeldig"), st, fg, 1);
         } else if (bs[i] == TrailerButton) {
-            gfx::text(r.x + r.w / 2, cy + 9, "Trailer", st, fg, 1);
+            gfx::text(r.x + r.w / 2, cy + 9, T("Trailer"), st, fg, 1);
         } else if (bs[i] == WatchedButton) {
             const bool seen = m_view.item.played;
             const uint32_t cc = seen ? 0xff30d158u : alpha(fg, 0.85f);
