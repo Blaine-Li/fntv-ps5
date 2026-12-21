@@ -98,6 +98,7 @@ static atomic_int audio_queue_count;
 static volatile float s_speed = 1.0f;
 static volatile float s_play_speed = 1.0f;
 static atomic_int s_align_pending;
+static atomic_int s_audio_preroll_ready;
 static atomic_uint s_reset_gen;
 static int s_tempo_flush;
 static int s_dsp_reset;
@@ -132,6 +133,8 @@ volatile double audio_clock_seconds = 0.0;
 static double first_audio_pts_seconds = -1.0;
 
 int evo_audio_queued_blocks(void) { return atomic_load(&audio_queue_count); }
+int evo_audio_preroll_ready(void) { return atomic_load(&s_audio_preroll_ready); }
+unsigned evo_audio_reset_gen(void) { return atomic_load(&s_reset_gen); }
 
 void evo_audio_reset_queue(void)
 {
@@ -145,6 +148,7 @@ void evo_audio_reset_queue(void)
     audio_clock_seconds = 0.0;
     first_audio_pts_seconds = -1.0;
     atomic_store(&s_align_pending, 0);
+    atomic_store(&s_audio_preroll_ready, 0);
     atomic_fetch_add(&s_reset_gen, 1u);
 }
 /* Set by the resume path (PlaybackController::open): that seek lands on the
@@ -280,6 +284,9 @@ void *audio_output_thread(void *arg) {
      */
     double video_rel_at_wait = -1.0;
     int    video_stuck_iters = 0;
+    long long trim_skip_samples = 0;
+    long long lead_silence_samples = 0;
+    int    trim_empty_iters = 0;
     unsigned seen_reset_gen = atomic_load(&s_reset_gen);
     while (__atomic_load_n(&audio_thread_running, __ATOMIC_RELAXED)) {
         /* Mark busy before sampling the hold so the seeker can trust a
@@ -331,6 +338,9 @@ void *audio_output_thread(void *arg) {
             seen_reset_gen = cur_gen;
             video_rel_at_wait = -1.0;
             video_stuck_iters = 0;
+            trim_skip_samples = 0;
+            lead_silence_samples = 0;
+            trim_empty_iters = 0;
         }
         if (screen == 2 && !player_paused && audio_handle >= 1) {
             /*
@@ -399,9 +409,10 @@ void *audio_output_thread(void *arg) {
                 }
                 continue;
             }
-            /* Jelly5: align the audio clock to first_video_pts_seconds once both
-             * are known after open/seek (covers the 25 ms discard slack, codec
-             * priming, and dropped dependent E-AC-3 frames). */
+            /* Jelly5: align audio to first_video_pts_seconds once both are known
+             * after open/seek. For PCM within +/-2 s, trim early samples or prepend
+             * silent lead-in samples so sound and picture start together at t=0
+             * with no early audio and no mid-playback video freeze. */
             const int bs = jelly5_bs_active();
             const int64_t bs_first_us = bs ? jelly5_bs_first_pts_us() : -1;
             if (atomic_load(&s_align_pending) && first_video_pts_seconds >= 0.0 &&
@@ -409,9 +420,13 @@ void *audio_output_thread(void *arg) {
                 const double a0 = bs_first_us >= 0 ? (double)bs_first_us / 1000000.0
                                                    : first_audio_pts_seconds;
                 const double skew = a0 - first_video_pts_seconds;
-                if (skew > 0.015 && skew < 5.0 && video_rel < skew && video_stuck_iters < 125) {
-                    /* Audio starts after the first shown frame: hold with silence
-                     * (or IEC 61937 null bursts) until video reaches it. */
+                if (!bs && skew < -0.002 && skew > -2.0) {
+                    trim_skip_samples = (long long)(-skew * 48000.0);
+                    trim_empty_iters = 0;
+                } else if (!bs && skew > 0.002 && skew < 2.0) {
+                    lead_silence_samples = (long long)(skew * 48000.0);
+                } else if (skew > 0.015 && skew < 5.0 && video_rel < skew && video_stuck_iters < 125) {
+                    /* Bitstream or large skew: hold with silence until video reaches it. */
                     if (bs) {
                         video_stuck_iters += 2;
                         sceAudioOutOutput(audio_handle, jelly5_bs_silence());
@@ -420,17 +435,18 @@ void *audio_output_thread(void *arg) {
                         usleep(2000);
                     }
                     continue;
-                }
-                if (skew > 0.015 && skew < 5.0)
+                } else if (skew > 0.015 && skew < 5.0) {
                     atomic_fetch_add(&audio_clock_shift, (long long)((video_rel < skew ? video_rel : skew) * 48000.0));
-                else if (skew < -0.015 && skew > -5.0)
+                } else if (skew < -0.015 && skew > -5.0) {
                     atomic_fetch_add(&audio_clock_shift, (long long)(skew * 48000.0));
+                }
                 audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
                 video_stuck_iters = 0;
                 atomic_store(&s_align_pending, 0);
                 if (fabs(skew) > 0.015)
-                    evo_bt("%s: sync a=%.3f v=%.3f skew=%+.3f s vrel=%.3f",
-                           bs ? jelly5_bs_name() : "pcm", a0, first_video_pts_seconds, skew, video_rel);
+                    evo_bt("%s: sync a=%.3f v=%.3f skew=%+.3f s trim=%lld lead=%lld",
+                           bs ? jelly5_bs_name() : "pcm", a0, first_video_pts_seconds, skew,
+                           trim_skip_samples, lead_silence_samples);
             }
             if (bs) {
                 /* Jelly5: HDMI bitstream. One port grain of IEC 61937 bursts at a
@@ -448,6 +464,45 @@ void *audio_output_thread(void *arg) {
                 }
                 continue;
             }
+            if (lead_silence_samples > 0) {
+                if (lead_silence_samples >= AUDIO_BLOCK_SAMPLES) {
+                    sceAudioOutOutput(audio_handle, silence);
+                    audio_samples_played += AUDIO_BLOCK_SAMPLES;
+                    lead_silence_samples -= AUDIO_BLOCK_SAMPLES;
+                    audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
+                    continue;
+                }
+                atomic_fetch_add(&audio_clock_shift, lead_silence_samples);
+                lead_silence_samples = 0;
+                audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
+            }
+            while (trim_skip_samples > 0) {
+                if (trim_skip_samples < AUDIO_BLOCK_SAMPLES) {
+                    atomic_fetch_add(&audio_clock_shift, -trim_skip_samples);
+                    trim_skip_samples = 0;
+                    audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
+                    break;
+                }
+                double discard_media = 0.0;
+                const evo_pcm_t *d = next_output_block(&discard_media);
+                if (!d) {
+                    if (++trim_empty_iters >= 125) {
+                        trim_skip_samples = 0;
+                        break;
+                    }
+                    usleep(1000);
+                    break;
+                }
+                trim_empty_iters = 0;
+                trim_skip_samples -= (long long)llround(discard_media);
+                if (trim_skip_samples < 0) {
+                    atomic_fetch_add(&audio_clock_shift, -trim_skip_samples);
+                    trim_skip_samples = 0;
+                    audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
+                }
+            }
+            if (trim_skip_samples > 0)
+                continue;
             double media = 0.0;
             const evo_pcm_t *blk = next_output_block(&media);
             if (blk && evo_audio_spatial) {
@@ -756,6 +811,7 @@ static void note_first_audio_pts(double pts_s)
         first_audio_pts_seconds = pts_s;
         atomic_store(&audio_clock_shift, 0);
         atomic_store(&s_align_pending, 1);
+        atomic_store(&s_audio_preroll_ready, 1);
         anchor_resume_base();
     }
 }

@@ -53,28 +53,17 @@ float evo_audio_play_speed(void);
 /* Reset queued sound and clocks after both audio workers have parked or stopped. */
 void evo_audio_reset_queue(void);
 int evo_audio_queued_blocks(void);
+int evo_audio_preroll_ready(void);   /* 1 once first post-open/seek audio PTS is decoded */
+unsigned evo_audio_reset_gen(void);  /* bumps on every evo_audio_reset_queue() */
 extern int evo_audio_port_float;
 extern int evo_audio_output_mode; /* Jelly5: 0 auto, 1 stereo 2.0, 2 surround 7.1 */
 
 /*
- * Cold-start window after an open or a seek, in seconds of media.
- *
- * Video waits on the audio clock (decode_next_video_frame) and audio waits on
- * the video clock (audio_output_thread). Both comparisons are meaningful only
- * once the two clocks have been running long enough to mean something. A seek
- * resets BOTH to zero, so for the first fraction of a second afterwards each
- * side is throttling itself against a number that has barely moved - which is
- * what made the seconds after every seek run at half rate on hardware
- * (2026-09-28: 9.19/s and 12.79/s in the windows containing a seek, against
- * 23.98/s once settled).
- *
- * Inside this window neither side throttles the other. Nothing is unpaced:
- * video is still paced frame-by-frame by the presentation clock in
- * pp_playback_push_frame(), and audio is still paced by the output port
- * accepting blocks. The cross-throttles only exist to correct long-term
- * drift, and there is no long-term drift to correct yet.
+ * Short cold-start window after open/seek. The pre-roll barrier aligns v0 and
+ * a0 before releasing both timelines together, so only a brief margin is
+ * needed to avoid frame-1 jitter.
  */
-#define EVO_AV_SYNC_SETTLE_SEC 0.75
+#define EVO_AV_SYNC_SETTLE_SEC 0.15
 
 /* ---------------------------------------------------------------------------
  * Audio-out session state. Owned by evo_audio_out.c; still written directly by

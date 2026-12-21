@@ -27,6 +27,7 @@
 #include "pp_playback.h"
 #include "pp_frame.h"
 #include "pp_stage_breadcrumb.h"
+#include "jelly5_bitstream.h"
 
 #include "evo_vdec.h"
 #include "evo_packet_queue.h"
@@ -45,6 +46,7 @@
  * TRANSITIONAL: state still owned by main.c. Replaced by evo_pb_*() at A8.
  * ------------------------------------------------------------------------ */
 extern int                 player_paused;
+extern atomic_int          audio_seek_hold;
 extern int                 screen;
 extern double              media_duration_sec;
 extern int                 playback_profile;
@@ -502,10 +504,34 @@ int decode_next_video_frame(void)
              * path zeroes video_clock_seconds, so the UI position falls back
              * to the seek target while the window is open.
              */
+            int just_anchored = 0;
             if (pf.pts_us != INT64_MIN && !seek_discarding) {
                 video_clock_seconds = (double)pf.pts_us / 1000000.0;
-                if (first_video_pts_seconds < 0.0)
+                if (first_video_pts_seconds < 0.0) {
                     first_video_pts_seconds = video_clock_seconds;
+                    just_anchored = 1;
+                }
+            }
+
+            /*
+             * Pre-roll barrier after open/seek: once video reaches the first
+             * frame to show (v0), wait briefly (up to 300 ms) for audio to
+             * decode its first post-seek frame so audio trimming/lead-in and
+             * pp_clock start together at t=0 instead of playing out of sync
+             * and freezing later.
+             */
+            if (just_anchored && audio_stream_index >= 0 && audio_handle >= 1 &&
+                !jelly5_bs_active() && !player_paused) {
+                const long long t0 = now_ms();
+                while (!evo_audio_preroll_ready() || evo_audio_queued_blocks() == 0) {
+                    if (player_paused || !video_decode_ready || pb_prebuffer_hold || pb_scrub_hold ||
+                        atomic_load(&audio_seek_hold) || now_ms() - t0 >= 300)
+                        break;
+                    usleep(2000);
+                }
+                if (g_pp_pb.active && g_pp_pb.clock.started && !g_pp_pb.seek_discarding &&
+                    !player_paused && !g_pp_pb.clock.paused && pf.pts_us != INT64_MIN)
+                    pp_clock_reanchor(&g_pp_pb.clock, pf.pts_us);
             }
 
             video_rel = 0.0;
@@ -518,42 +544,54 @@ int decode_next_video_frame(void)
 
             if (seek_discarding) {
                 /* no pacing - the frame is about to be thrown away */
-            } else if (audio_rel > 0.05 &&
+            } else if (audio_rel > 0.02 &&
                        video_rel >= EVO_AV_SYNC_SETTLE_SEC) {
                 /*
-                 * Outside the cold-start window (EVO_AV_SYNC_SETTLE_SEC - see
-                 * evo_audio_out.h for why a freshly reset clock pair must not
-                 * throttle each other):
-                 *
-                 * Video ahead of audio: wait for audio, but NEVER freeze the
-                 * picture if audio clock stops (underrun / 44.1k stall).
-                 * Y2JB-class clips froze ~2s in when wait never broke out.
+                 * Smooth convergence for moderate lead (-250 ms .. -20 ms):
+                 * nudge each frame gently by a fraction of the error (<= 12 ms)
+                 * instead of freezing the screen dead. Large leads (< -250 ms)
+                 * still do a bounded wait (escape after ~120 ms with no audio
+                 * progress so a stalled audio track can never hang video).
                  */
-                double audio_at_wait = audio_rel;
-                int stuck_iters = 0;
+                if (behind < -0.250) {
+                    double audio_at_wait = audio_rel;
+                    int stuck_iters = 0;
 
-                while (behind < -0.008 &&
-                       !player_paused &&
-                       video_decode_ready &&
-                       wait_iters < 100) {
-                    int sleep_us = (int)((-behind) * 1000000.0);
-                    if (sleep_us > 15000)
-                        sleep_us = 15000;
-                    if (sleep_us < 500)
-                        sleep_us = 500;
-                    usleep(sleep_us);
-                    audio_rel = audio_clock_seconds - evo_av_offset_s;
-                    behind = audio_rel - video_rel;
-                    wait_iters++;
-                    if (audio_rel <= audio_at_wait + 0.0005)
-                        stuck_iters++;
-                    else {
-                        audio_at_wait = audio_rel;
-                        stuck_iters = 0;
+                    while (behind < -0.020 &&
+                           !player_paused &&
+                           video_decode_ready &&
+                           wait_iters < 100) {
+                        int sleep_us = (int)((-behind) * 1000000.0);
+                        if (sleep_us > 15000)
+                            sleep_us = 15000;
+                        if (sleep_us < 500)
+                            sleep_us = 500;
+                        usleep(sleep_us);
+                        audio_rel = audio_clock_seconds - evo_av_offset_s;
+                        behind = audio_rel - video_rel;
+                        wait_iters++;
+                        if (audio_rel <= audio_at_wait + 0.0005)
+                            stuck_iters++;
+                        else {
+                            audio_at_wait = audio_rel;
+                            stuck_iters = 0;
+                        }
+                        if (stuck_iters >= 8)
+                            break;
                     }
-                    /* ~120ms with no audio progress → present anyway */
-                    if (stuck_iters >= 8)
-                        break;
+                    if (g_pp_pb.active && !g_pp_pb.seek_discarding &&
+                        !player_paused && !g_pp_pb.clock.paused && pf.pts_us != INT64_MIN)
+                        pp_clock_reanchor(&g_pp_pb.clock, pf.pts_us);
+                } else if (behind < -0.020 && !player_paused && video_decode_ready) {
+                    int nudge_us = (int)((-behind - 0.015) * 0.25 * 1000000.0);
+                    if (nudge_us > 12000)
+                        nudge_us = 12000;
+                    if (nudge_us > 500) {
+                        usleep(nudge_us);
+                        if (g_pp_pb.active && !g_pp_pb.seek_discarding &&
+                            !player_paused && !g_pp_pb.clock.paused && pf.pts_us != INT64_MIN)
+                            pp_clock_reanchor(&g_pp_pb.clock, pf.pts_us);
+                    }
                 }
 
                 /* Badly late vs audio: drop queued non-keys, still show frame.
