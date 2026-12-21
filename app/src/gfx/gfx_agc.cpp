@@ -1772,6 +1772,13 @@ Texture *make_icon_texture(Icon kind)
                 d = std::max(bubble, -std::min(l1, l2));
                 break;
             }
+            case Icon::Info: {
+                const float ring = std::fabs(std::hypot(u - 0.50f, v - 0.50f) - 0.37f) - 0.052f;
+                const float dot = std::hypot(u - 0.50f, v - 0.31f) - 0.055f;
+                const float stem = sdf_seg(u, v, 0.50f, 0.47f, 0.50f, 0.70f) - 0.052f;
+                d = std::min(ring, std::min(dot, stem));
+                break;
+            }
             }
             const float a = std::max(0.f, std::min(1.f, 0.5f - d / aa));
             const uint32_t v8 = (uint32_t)(a * 255.f + 0.5f);
@@ -1785,9 +1792,9 @@ Texture *make_icon_texture(Icon kind)
 
 void icon(const Rect &r, Icon kind, uint32_t color)
 {
-    static Texture *s_icons[9] = {};
+    static Texture *s_icons[10] = {};
     const size_t idx = (size_t)kind;
-    if (idx >= 9 || r.w <= 0 || r.h <= 0)
+    if (idx >= 10 || r.w <= 0 || r.h <= 0)
         return;
     if (!s_icons[idx])
         s_icons[idx] = make_icon_texture(kind);

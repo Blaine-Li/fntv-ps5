@@ -477,9 +477,17 @@ void Home::draw_backdrop(float dt)
         const bool colour = m_bd[i].url.compare(0, 7, "colour:") == 0;
         if (const gfx::Texture *t = colour ? nullptr : art::get(m_bd[i].url, 1920, 1080))
             draw_drift(full, t, a, m_now - m_bd[i].since, m_bd[i].url);
-        else if (i == 0 || colour || art::failed(m_bd[i].url))
-            if (const gfx::Texture *ph = art::blurhash(m_bd[i].hash))
+        else if (i == 0 || colour || art::failed(m_bd[i].url)) {
+            if (const gfx::Texture *ph = art::blurhash(m_bd[i].hash)) {
                 gfx::image(full, ph, a, 0, true);
+            } else if (!room) {
+                /* Items with neither backdrop nor BlurHash (e.g. Libraries tiles):
+                 * fade to a fixed soft dark gradient instead of snapping to black. */
+                gfx::fill_vgradient(full, alpha(0xff131c2eu, a), alpha(0xff07090fu, a));
+                gfx::fill_vgradient({full.x, full.y, full.w, full.h * 0.62f},
+                                    alpha(0x3a243b61u, a), 0x00000000u);
+            }
+        }
     }
     if (room)
         gfx::vr_additive(false);

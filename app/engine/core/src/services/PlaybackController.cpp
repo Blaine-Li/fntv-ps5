@@ -1191,7 +1191,10 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
 #ifdef NUVIO_APP
                     s16_only = std::strstr(nuvio_vdec_conf, "audio_s16=1") != nullptr;
 #endif
-                    if (chCount > 2 && !vr) {
+                    const bool force_stereo = (evo_audio_output_mode == 1);
+                    const bool force_surround = (evo_audio_output_mode == 2);
+                    const bool want_surround = !vr && !force_stereo && (force_surround || chCount > 2);
+                    if (want_surround) {
                         handle = s16_only ? -1
                                           : sceAudioOutOpen(0xFF, 0, 0, AUDIO_BLOCK_SAMPLES, 48000,
                                                             5 /* FLOAT_8CH */);
@@ -1209,7 +1212,7 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
                         }
                     }
 
-                    /* Surround refused (or a genuinely stereo source): stereo. */
+                    /* Surround refused (or stereo requested / source): stereo. */
                     if (handle < 1) {
                         evo_audio_channels = 2;
                         evo_audio_port_float = 1;
@@ -1226,7 +1229,7 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
                      * queue (5.1 / 7.1 as 8, the rest as 2) and are rendered to this
                      * stereo port for the head, as virtual speakers round the screen. */
                     if (vr && handle >= 1) {
-                        evo_audio_channels = chCount > 2 ? 8 : 2;
+                        evo_audio_channels = (!force_stereo && (force_surround || chCount > 2)) ? 8 : 2;
                         evo_audio_spatial = 1;
                         evo_vr_audio_reset();
                     }

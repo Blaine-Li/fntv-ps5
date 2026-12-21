@@ -112,6 +112,7 @@ void evo_audio_set_speed(float speed)
 float evo_audio_speed(void) { return jelly5_bs_active() ? 1.0f : s_speed; }
 float evo_audio_play_speed(void) { return s_play_speed; }
 int evo_audio_port_float = 1;
+int evo_audio_output_mode = 0; /* 0 auto, 1 stereo 2.0, 2 surround 7.1 */
 volatile long long audio_samples_played = 0;
 /*
  * The sound's clock follows the sound's timestamps across a gap.

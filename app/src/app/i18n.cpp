@@ -385,6 +385,18 @@ const std::unordered_map<std::string, const char *> &english_table()
         {"Kunne ikke lese lyden", "Couldn't read the audio"},
         {"Synkroniser automatisk", "Sync automatically"},
         {"Lytter … %d %%", "Listening … %d %%"},
+        {"Avspillingsinfo", "Playback info"},
+        {"Full", "Full"},
+        {"Begrenset", "Limited"},
+        {"Fargematrise", "Color matrix"},
+        {"Tapte bilder", "Dropped frames"},
+        {"A/V-synk", "A/V sync"},
+        {"Nedmiks", "Downmix"},
+        {"PCM %d kanaler  ·  %s  ·  48 kHz%s", "PCM %d ch  ·  %s  ·  48 kHz%s"},
+        {"Lydutgang", "Audio output"},
+        {"Stereo 2.0", "Stereo 2.0"},
+        {"Surround 7.1", "Surround 7.1"},
+        {"Automatisk (etter kilde)", "Automatic (match source)"},
     };
     return t;
 }

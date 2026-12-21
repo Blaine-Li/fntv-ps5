@@ -193,13 +193,11 @@ int prospero_audio_resampler_configure(
         return 0;
     }
 
-    /* Jelly5: keep the source's level instead of applying libswresample's
-     * rematrix_maxval=1.0 normalization (which attenuated 5.1 -> stereo and
-     * multi-channel -> 7.1 mixes). The output limiter in jelly5_dsp caps peaks
-     * at -1 dBFS whenever channels are remixed. */
-    prospero_audio_downmix =
-        input_layout.nb_channels > out_channels ||
-        (out_channels == 8 && input_layout.nb_channels >= 6 && input_layout.nb_channels != 8);
+    /* Standard ITU-R BS.775 / Dolby downmix: omit LFE to avoid bass overload
+     * and limiter pumping, only flag downmix when actually reducing channels
+     * (not 5.1 -> 8ch padding), and apply -3 dB headroom when downmixing so
+     * dialogue stays balanced without rematrix_maxval=1.0's harsh attenuation. */
+    prospero_audio_downmix = input_layout.nb_channels > out_channels;
 
     av_opt_set_double(
         prospero_audio_swr,
@@ -218,9 +216,18 @@ int prospero_audio_resampler_configure(
     av_opt_set_double(
         prospero_audio_swr,
         "lfe_mix_level",
-        0.5,
+        0.0,
         0
     );
+
+    if (prospero_audio_downmix) {
+        av_opt_set_double(
+            prospero_audio_swr,
+            "rematrix_volume",
+            0.70710678,
+            0
+        );
+    }
 
     if (swr_init(prospero_audio_swr) < 0) {
         av_channel_layout_uninit(

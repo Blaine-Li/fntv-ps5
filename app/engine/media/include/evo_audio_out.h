@@ -54,6 +54,7 @@ float evo_audio_play_speed(void);
 void evo_audio_reset_queue(void);
 int evo_audio_queued_blocks(void);
 extern int evo_audio_port_float;
+extern int evo_audio_output_mode; /* Jelly5: 0 auto, 1 stereo 2.0, 2 surround 7.1 */
 
 /*
  * Cold-start window after an open or a seek, in seconds of media.

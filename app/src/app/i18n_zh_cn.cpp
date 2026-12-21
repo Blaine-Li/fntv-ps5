@@ -559,6 +559,19 @@ const std::unordered_map<std::string, const char *> &chinese_simplified_table()
         {"Kunne ikke lese lyden", "无法读取音频"},
         {"Synkroniser automatisk", "自动同步"},
         {"Lytter … %d %%", "正在聆听 … %d %%"},
+        {"Info", "信息"},
+        {"Avspillingsinfo", "播放信息"},
+        {"Full", "全范围 (Full)"},
+        {"Begrenset", "有限范围 (Limited)"},
+        {"Fargematrise", "色彩矩阵"},
+        {"Tapte bilder", "丢帧"},
+        {"A/V-synk", "音画同步"},
+        {"Nedmiks", "下混"},
+        {"PCM %d kanaler  ·  %s  ·  48 kHz%s", "PCM %d 声道  ·  %s  ·  48 kHz%s"},
+        {"Lydutgang", "音频输出"},
+        {"Stereo 2.0", "立体声 2.0"},
+        {"Surround 7.1", "环绕声 7.1"},
+        {"Automatisk (etter kilde)", "自动（按片源）"},
     };
     return t;
 }

@@ -63,7 +63,7 @@ int section_of(int row)
            : row <= SettingsScreen::ThemeMusic      ? 1
            : row <= SettingsScreen::StillWatching   ? 2
            : row <= SettingsScreen::VrSoftness      ? 3
-           : row <= SettingsScreen::Bitstream       ? 4
+           : row <= SettingsScreen::AudioOutput     ? 4
            : row <= SettingsScreen::SubBackground   ? 5
            : row <= SettingsScreen::SkipCommercial  ? 6
            : row <= SettingsScreen::SeerrTest       ? 7
@@ -120,7 +120,7 @@ const char *label_of(int row)
                                   T("Foretrukket lydspråk"),
                                   T("Lydforsinkelse"),
                                   T("Demp høye lyder (nattmodus)"),
-                                  T("HDMI-bitstr\xC3\xB8m"),
+                                  T("Lydutgang"),
                                   T("Undertekster"),
                                   T("Undertekstspråk"),
                                   T("Undertekststørrelse"),
@@ -259,8 +259,10 @@ std::string SettingsScreen::value(Row r) const
         }
     case NightMode: return s.local.night_mode ? T("På") : T("Av");
     case DarkMode: return s.local.dark_mode ? T("På") : T("Av");
-    case Bitstream:   /* night mode needs the sound decoded here, so it wins */
-        return !s.local.hdmi_bitstream ? T("Av") : s.local.night_mode ? T("Av med nattmodus") : T("På");
+    case AudioOutput:
+        return s.local.audio_output == 1 ? T("Stereo 2.0")
+               : s.local.audio_output == 2 ? T("Surround 7.1")
+                                           : T("Automatisk (etter kilde)");
     case ThemeMusic: return s.local.theme_music ? T("På") : T("Av");
     case LargePosterBadges: return s.local.large_poster_badges ? T("På") : T("Av");
     case VrAuto: return s.local.vr_auto ? T("På") : T("Av");
@@ -375,9 +377,10 @@ void SettingsScreen::change(Row r, int dir)
         settings::set_local(s.local);
         evo_agc_vr_set_dark_mode(s.local.dark_mode);
         break;
-    case Bitstream:   /* from the next playback */
-        s.local.hdmi_bitstream = !s.local.hdmi_bitstream;
+    case AudioOutput:   /* from the next playback: Auto, Stereo 2.0, Surround 7.1 */
+        s.local.audio_output = cycle(s.local.audio_output, 3);
         settings::set_local(s.local);
+        evo_audio_output_mode = s.local.audio_output;
         break;
     case ThemeMusic:
         s.local.theme_music = !s.local.theme_music;

@@ -49,6 +49,7 @@ public:
     void end();
     bool group_end() const { return m_group_end; }   /* ended as a SyncPlay group's item */
     bool stats_shown() const { return m_stats; }   /* L3: the playback info panel */
+    bool info_shown() const { return m_overlay == Overlay::Info; }   /* bottom-bar info overlay */
     bool controls_shown() const { return m_controls; }
     void loading_gone() { a_loading.snap(0.f); }   /* PS VR2: the cinema came; no fade over the film */
     bool seeking() const { return m_seeking; }     /* a scrub waits to be committed (○ cancels it) */
@@ -80,9 +81,9 @@ public:
     }
 
 private:
-    enum class Overlay { None, Tracks, Episodes, Chapters, Channels };
+    enum class Overlay { None, Tracks, Episodes, Chapters, Channels, Info };
     enum class Zone { Bar, Buttons };
-    enum class Button { PlayPause, Episodes, Chapters, Tracks, Speed, Next, Channels, PrevChannel };
+    enum class Button { PlayPause, Episodes, Chapters, Tracks, Speed, Info, Next, Channels, PrevChannel };
 
     /* Live TV. */
     bool m_live = false;                /* no end, no seeking */
@@ -212,6 +213,7 @@ private:
     Drop m_chap_drop;
     Drop m_skip_drop;   /* the skip button's focus */
     void draw_chapters(const NuvioStatus &st, float a, float dt);
+    void draw_info_overlay(const NuvioStatus &st, float a);
     /* A trickplay thumbnail of the moment `pos` into r; false without trickplay. */
     bool trick_thumb(const gfx::Rect &r, double pos, float a, float radius);
     Anim m_lyric_scroll;                /* music: the lyrics' line, eased */

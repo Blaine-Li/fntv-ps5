@@ -103,8 +103,9 @@ typedef struct nuvio_sub_sprite {
 } nuvio_sub_sprite;
 
 /* Called when the visible subtitle layers change (count == 0 clears them).
- * Pixel pointers are valid only for the duration of the callback. */
-typedef void (*nuvio_sub_upload_fn)(void *ctx, const nuvio_sub_sprite *sprites,
+ * Pixel pointers are valid only for the duration of the callback.
+ * Returns 1 when all layers were uploaded/cleared, 0 on transient GPU failure. */
+typedef int  (*nuvio_sub_upload_fn)(void *ctx, const nuvio_sub_sprite *sprites,
                                     int count, int pixels_changed);
 
 /* Renders subtitles at the display panel's native resolution (panel_w x panel_h).

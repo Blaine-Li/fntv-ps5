@@ -82,19 +82,88 @@ static int s_loader_busy;     /* the loader is parsing a track outside the lock 
 static int s_last_hint = -1;
 static ui_image s_scratch[2];
 static size_t s_scratch_cap[2];
-static uint32_t *s_pgs_mid;
-static size_t s_pgs_mid_cap;
+
+/* Background upscale worker for PGS / bitmap subtitles (runs outside s_lock). */
+#define PGS_EVENT_PIXEL_BUDGET (1500000u)
+#define PGS_ANIM_GAP_MS        200
+
+typedef struct pgs_job_rect {
+    ui_image src;
+    int out_w, out_h;
+    float dst_x, dst_y, dst_w, dst_h;
+    int want_upscale;
+    int exact_sharp;
+} pgs_job_rect;
+
+typedef struct pgs_job {
+    int session;
+    int sel;
+    unsigned gen;
+    int64_t ev_start;
+    int panel_w, panel_h;
+    nuvio_rect dst;
+    int n;
+    pgs_job_rect *rects;
+} pgs_job;
+
+typedef struct pgs_result_rect {
+    ui_image img;
+    int out_w, out_h;
+    float dst_x, dst_y, dst_w, dst_h;
+    int sharp;
+    int valid;
+} pgs_result_rect;
+
+typedef struct pgs_result {
+    int session;
+    int sel;
+    unsigned gen;
+    int64_t ev_start;
+    int panel_w, panel_h;
+    nuvio_rect dst;
+    int n;
+    pgs_result_rect *rects;
+} pgs_result;
+
+static pthread_mutex_t s_pgs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_pgs_cond = PTHREAD_COND_INITIALIZER;
+static int             s_pgs_up;
+static unsigned        s_pgs_gen;
+static pgs_job        *s_pgs_pending;
+static pgs_result     *s_pgs_done;
+
+static void pgs_free_job(pgs_job *j)
+{
+    if (!j)
+        return;
+    for (int i = 0; i < j->n; i++)
+        ui_image_free(&j->rects[i].src);
+    free(j->rects);
+    free(j);
+}
+
+static void pgs_free_result(pgs_result *r)
+{
+    if (!r)
+        return;
+    for (int i = 0; i < r->n; i++)
+        ui_image_free(&r->rects[i].img);
+    free(r->rects);
+    free(r);
+}
 
 /* What was last drawn, to tell when a redraw is needed. */
 static struct {
     int sel;
     int drew;
     int64_t bmp_start;        /* start of the bitmap event drawn, INT64_MIN = none */
+    int bmp_upscaled;         /* 1 once upscaled sprites (or skip decision) settled */
+    int bmp_submitted;        /* 1 once current bmp_start has been queued to worker */
     nuvio_rect video;
     float lift;
     unsigned style_gen;
     int canvas_w, canvas_h;
-} s_last = {-2, 0, INT64_MIN, {0, 0, 0, 0}, 0.0f, 0, 0, 0};
+} s_last = {-2, 0, INT64_MIN, 0, 0, {0, 0, 0, 0}, 0.0f, 0, 0, 0};
 
 /* ---- fonts -------------------------------------------------------------- */
 
@@ -829,13 +898,19 @@ void nuvio_subs_close(void)
     s_last.sel = -2;
     s_last.drew = 0;
     s_last.bmp_start = INT64_MIN;
+    s_last.bmp_upscaled = 0;
+    s_last.bmp_submitted = 0;
     for (int i = 0; i < 2; i++) {
         ui_image_free(&s_scratch[i]);
         s_scratch_cap[i] = 0;
     }
-    free(s_pgs_mid);
-    s_pgs_mid = NULL;
-    s_pgs_mid_cap = 0;
+    pthread_mutex_lock(&s_pgs_lock);
+    s_pgs_gen++;
+    pgs_free_job(s_pgs_pending);
+    s_pgs_pending = NULL;
+    pgs_free_result(s_pgs_done);
+    s_pgs_done = NULL;
+    pthread_mutex_unlock(&s_pgs_lock);
     pthread_mutex_unlock(&s_lock);
 }
 
@@ -999,18 +1074,35 @@ static void add_bitmap_event(strack *t, const AVSubtitle *sub, int64_t start, in
         const AVSubtitleRect *r = sub->rects[k];
         if (r->type != SUBTITLE_BITMAP || r->w <= 0 || r->h <= 0 || !r->data[0] || !r->data[1])
             continue;
-        bmp_rect *br = &e->r[e->n];
-        const size_t need = (size_t)r->w * (size_t)r->h * 4;
-        if (t->bytes + need > BITMAP_CAP)
-            continue;         /* over the cap: this cue is not shown */
-        if (ui_image_alloc(&br->img, r->w, r->h) != 0)
-            continue;
-        t->bytes += need;
         const uint32_t *pal = (const uint32_t *)r->data[1];
+        /* Tight alpha-bbox crop so empty padding isn't stored, uploaded, or upscaled. */
+        int x0 = r->w, y0 = r->h, x1 = -1, y1 = -1;
         for (int y = 0; y < r->h; y++) {
             const uint8_t *src = r->data[0] + (size_t)y * r->linesize[0];
-            uint32_t *dst = br->img.px + (size_t)y * r->w;
             for (int x = 0; x < r->w; x++) {
+                if ((pal[src[x]] >> 24) != 0) {
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                }
+            }
+        }
+        if (x1 < x0 || y1 < y0)
+            continue;
+        const int cw = x1 - x0 + 1;
+        const int ch = y1 - y0 + 1;
+        bmp_rect *br = &e->r[e->n];
+        const size_t need = (size_t)cw * (size_t)ch * 4;
+        if (t->bytes + need > BITMAP_CAP)
+            continue;         /* over the cap: this cue is not shown */
+        if (ui_image_alloc(&br->img, cw, ch) != 0)
+            continue;
+        t->bytes += need;
+        for (int y = 0; y < ch; y++) {
+            const uint8_t *src = r->data[0] + (size_t)(y0 + y) * r->linesize[0] + x0;
+            uint32_t *dst = br->img.px + (size_t)y * cw;
+            for (int x = 0; x < cw; x++) {
                 const uint32_t c = pal[src[x]];          /* 0xAARRGGBB */
                 const uint32_t a = c >> 24;
                 const uint32_t rr = ((c >> 16) & 0xff) * a / 255;
@@ -1019,8 +1111,8 @@ static void add_bitmap_event(strack *t, const AVSubtitle *sub, int64_t start, in
                 dst[x] = rr | (gg << 8) | (bb << 16) | (a << 24);
             }
         }
-        br->x = r->x;
-        br->y = r->y;
+        br->x = r->x + x0;
+        br->y = r->y + y0;
         e->n++;
     }
     if (e->n == 0) {
@@ -1533,17 +1625,44 @@ static inline void pgs_bilerp(const uint32_t *img, int w, int h, float x, float 
  *      frame: smooths along the tangent (-ny, nx) to erase curve/diagonal
  *      jaggies (guarded at corners so sharp glyph tips stay crisp) while
  *      sharpening across the normal (nx, ny), clamped to 3x3 [min, max].
- * Caller frees `out`. */
-static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image *out)
+ * Caller frees `out`. Runs on the background PGS worker with its own mid buffer. */
+static float s_bicubic_d2_lut[1025];
+static int   s_bicubic_d2_ready;
+
+static inline float pgs_bicubic_d2(float d2)
+{
+    if (d2 >= 4.0f)
+        return 0.0f;
+    if (d2 <= 0.0f)
+        return 1.0f;
+    const float f = d2 * 256.0f;
+    const int i = (int)f;
+    const float t = f - (float)i;
+    return s_bicubic_d2_lut[i] + (s_bicubic_d2_lut[i + 1] - s_bicubic_d2_lut[i]) * t;
+}
+
+static void pgs_init_luts(void)
+{
+    if (s_bicubic_d2_ready)
+        return;
+    for (int i = 0; i <= 1024; i++)
+        s_bicubic_d2_lut[i] = pgs_bicubic(sqrtf((float)i * (1.0f / 256.0f)));
+    s_bicubic_d2_ready = 1;
+}
+
+static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h,
+                             uint32_t **mid_buf, size_t *mid_cap, ui_image *out)
 {
     memset(out, 0, sizeof *out);
     if (!src || !src->px || src->w < 2 || src->h < 2 || out_w <= 0 || out_h <= 0)
         return -1;
     const size_t out_bytes = (size_t)out_w * (size_t)out_h * 4u;
-    if (pgs_reserve(&s_pgs_mid, &s_pgs_mid_cap, out_bytes) != 0 ||
+    if (pgs_reserve(mid_buf, mid_cap, out_bytes) != 0 ||
         ui_image_alloc(out, out_w, out_h) != 0)
         return -1;
+    uint32_t *mid = *mid_buf;
 
+    pgs_init_luts();
     static int s_ewa2x_ready = 0;
     static float s_ewa2x[2][2][16];
     if (!s_ewa2x_ready) {
@@ -1554,7 +1673,8 @@ static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image
                 float sum = 0.0f;
                 for (int ky = -1; ky <= 2; ky++)
                     for (int kx = -1; kx <= 2; kx++) {
-                        const float wt = pgs_bicubic(hypotf(fx - (float)kx, fy - (float)ky));
+                        const float dx = fx - (float)kx, dy = fy - (float)ky;
+                        const float wt = pgs_bicubic_d2(dx * dx + dy * dy);
                         s_ewa2x[py][px][(ky + 1) * 4 + (kx + 1)] = wt;
                         sum += wt;
                     }
@@ -1575,11 +1695,16 @@ static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image
         const int by = (int)floorf(uy);
         const float fy = uy - (float)by;
         const int y_phase = y & 1 ? 0 : 1;
-        uint32_t *dr = s_pgs_mid + (size_t)y * (size_t)out_w;
+        uint32_t *dr = mid + (size_t)y * (size_t)out_w;
         int ys[4];
         for (int ky = 0; ky < 4; ky++) {
             int yy = by - 1 + ky;
             ys[ky] = yy < 0 ? 0 : (yy >= sh ? sh - 1 : yy);
+        }
+        float dy2[4];
+        for (int ky = -1; ky <= 2; ky++) {
+            const float ddy = fy - (float)ky;
+            dy2[ky + 1] = ddy * ddy;
         }
         for (int x = 0; x < out_w; x++) {
             const float ux = ((float)x + 0.5f) * inv_x - 0.5f;
@@ -1595,11 +1720,16 @@ static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image
             if (is_2x) {
                 tab = s_ewa2x[y_phase][x & 1 ? 0 : 1];
             } else {
+                float dx2[4];
+                for (int kx = -1; kx <= 2; kx++) {
+                    const float ddx = fx - (float)kx;
+                    dx2[kx + 1] = ddx * ddx;
+                }
                 float sum = 0.0f;
-                for (int ky = -1; ky <= 2; ky++)
-                    for (int kx = -1; kx <= 2; kx++) {
-                        const float wt = pgs_bicubic(hypotf(fx - (float)kx, fy - (float)ky));
-                        local_w[(ky + 1) * 4 + (kx + 1)] = wt;
+                for (int ky = 0; ky < 4; ky++)
+                    for (int kx = 0; kx < 4; kx++) {
+                        const float wt = pgs_bicubic_d2(dx2[kx] + dy2[ky]);
+                        local_w[ky * 4 + kx] = wt;
                         sum += wt;
                     }
                 const float norm = sum != 0.0f ? 1.0f / sum : 1.0f;
@@ -1645,9 +1775,9 @@ static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image
     for (int y = 0; y < out_h; y++) {
         const int ym = y > 0 ? y - 1 : 0;
         const int yp = y + 1 < out_h ? y + 1 : out_h - 1;
-        const uint32_t *ra = s_pgs_mid + (size_t)ym * (size_t)out_w;
-        const uint32_t *rb = s_pgs_mid + (size_t)y * (size_t)out_w;
-        const uint32_t *rc = s_pgs_mid + (size_t)yp * (size_t)out_w;
+        const uint32_t *ra = mid + (size_t)ym * (size_t)out_w;
+        const uint32_t *rb = mid + (size_t)y * (size_t)out_w;
+        const uint32_t *rc = mid + (size_t)yp * (size_t)out_w;
         uint32_t *dr = out->px + (size_t)y * (size_t)out_w;
         for (int x = 0; x < out_w; x++) {
             const int xl = x > 0 ? x - 1 : 0;
@@ -1666,18 +1796,19 @@ static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image
             const float k6 = pgs_edge_key(nb[6]), k7 = pgs_edge_key(nb[7]), k8 = pgs_edge_key(nb[8]);
             const float gx = (k2 + 2.0f * k5 + k8) - (k0 + 2.0f * k3 + k6);
             const float gy = (k6 + 2.0f * k7 + k8) - (k0 + 2.0f * k1 + k2);
-            const float mag = hypotf(gx, gy);
-            if (mag < 16.0f) {
+            const float mag2 = gx * gx + gy * gy;
+            if (mag2 < 256.0f) {
                 dr[x] = center;
                 continue;
             }
-            const float nx = gx / mag, ny = gy / mag;
+            const float inv_mag = 1.0f / sqrtf(mag2);
+            const float nx = gx * inv_mag, ny = gy * inv_mag;
             const float tx = -ny, ty = nx;
             float tm[4], tp[4], nm[4], np[4];
-            pgs_bilerp(s_pgs_mid, out_w, out_h, (float)x - tx, (float)y - ty, tm);
-            pgs_bilerp(s_pgs_mid, out_w, out_h, (float)x + tx, (float)y + ty, tp);
-            pgs_bilerp(s_pgs_mid, out_w, out_h, (float)x - nx, (float)y - ny, nm);
-            pgs_bilerp(s_pgs_mid, out_w, out_h, (float)x + nx, (float)y + ny, np);
+            pgs_bilerp(mid, out_w, out_h, (float)x - tx, (float)y - ty, tm);
+            pgs_bilerp(mid, out_w, out_h, (float)x + tx, (float)y + ty, tp);
+            pgs_bilerp(mid, out_w, out_h, (float)x - nx, (float)y - ny, nm);
+            pgs_bilerp(mid, out_w, out_h, (float)x + nx, (float)y + ny, np);
             const float tm_k = 0.5f * (0.299f * tm[0] + 0.587f * tm[1] + 0.114f * tm[2] + tm[3]);
             const float tp_k = 0.5f * (0.299f * tp[0] + 0.587f * tp[1] + 0.114f * tp[2] + tp[3]);
             float guard = 1.0f - fabsf(tm_k + tp_k - 2.0f * k4) * (1.0f / 200.0f);
@@ -1703,6 +1834,81 @@ static int pgs_upscale_sharp(const ui_image *src, int out_w, int out_h, ui_image
         }
     }
     return 0;
+}
+
+static void *pgs_worker(void *arg)
+{
+    (void)arg;
+    uint32_t *mid = NULL;
+    size_t mid_cap = 0;
+    for (;;) {
+        pthread_mutex_lock(&s_pgs_lock);
+        while (!s_pgs_pending)
+            pthread_cond_wait(&s_pgs_cond, &s_pgs_lock);
+        pgs_job *job = s_pgs_pending;
+        s_pgs_pending = NULL;
+        pthread_mutex_unlock(&s_pgs_lock);
+
+        pgs_result *res = (pgs_result *)calloc(1, sizeof *res);
+        if (res) {
+            res->session = job->session;
+            res->sel = job->sel;
+            res->gen = job->gen;
+            res->ev_start = job->ev_start;
+            res->panel_w = job->panel_w;
+            res->panel_h = job->panel_h;
+            res->dst = job->dst;
+            res->n = job->n;
+            res->rects = (pgs_result_rect *)calloc((size_t)job->n, sizeof *res->rects);
+        }
+        int ok = res && res->rects;
+        int cancelled = 0;
+        if (ok) {
+            for (int k = 0; k < job->n; k++) {
+                pthread_mutex_lock(&s_pgs_lock);
+                cancelled = job->gen != s_pgs_gen;
+                pthread_mutex_unlock(&s_pgs_lock);
+                if (cancelled)
+                    break;
+                const pgs_job_rect *jr = &job->rects[k];
+                pgs_result_rect *rr = &res->rects[k];
+                rr->dst_x = jr->dst_x;
+                rr->dst_y = jr->dst_y;
+                rr->dst_w = jr->dst_w;
+                rr->dst_h = jr->dst_h;
+                if (jr->want_upscale &&
+                    pgs_upscale_sharp(&jr->src, jr->out_w, jr->out_h, &mid, &mid_cap, &rr->img) == 0) {
+                    rr->out_w = jr->out_w;
+                    rr->out_h = jr->out_h;
+                    rr->dst_x = floorf(jr->dst_x + 0.5f);
+                    rr->dst_y = floorf(jr->dst_y + 0.5f);
+                    rr->dst_w = (float)jr->out_w;
+                    rr->dst_h = (float)jr->out_h;
+                    rr->sharp = 1;
+                    rr->valid = 1;
+                } else {
+                    rr->img = jr->src;
+                    job->rects[k].src.px = NULL;   /* ownership moved */
+                    rr->out_w = rr->img.w;
+                    rr->out_h = rr->img.h;
+                    rr->sharp = jr->exact_sharp;
+                    rr->valid = rr->img.px != NULL;
+                }
+            }
+        }
+        const unsigned job_gen = job->gen;
+        pgs_free_job(job);
+        pthread_mutex_lock(&s_pgs_lock);
+        if (ok && !cancelled && job_gen == s_pgs_gen) {
+            pgs_free_result(s_pgs_done);
+            s_pgs_done = res;
+            res = NULL;
+        }
+        pthread_mutex_unlock(&s_pgs_lock);
+        pgs_free_result(res);
+    }
+    free(mid);
+    return NULL;
 }
 
 static int ensure_scratch(int idx, int w, int h)
@@ -1781,16 +1987,19 @@ int nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect v, float lift,
         track_font(t);
     const int layout_changed = s_last.sel != sel || s_last.video.x != v.x || s_last.video.y != v.y ||
                                s_last.video.w != v.w || s_last.video.h != v.h ||
-                               s_last.lift != lift || s_last.style_gen != s_style_gen ||
+                               (t && t->ass && s_last.lift != lift) || s_last.style_gen != s_style_gen ||
                                s_last.canvas_w != panel_w || s_last.canvas_h != panel_h;
     int changed = 0;
 
     if (!ready) {
         if (s_last.drew || layout_changed) {
-            upload(ctx, NULL, 0, 1);
-            changed = s_last.drew;
-            s_last.drew = 0;
-            s_last.bmp_start = INT64_MIN;
+            if (upload(ctx, NULL, 0, 1)) {
+                changed = s_last.drew;
+                s_last.drew = 0;
+                s_last.bmp_start = INT64_MIN;
+                s_last.bmp_upscaled = 0;
+                s_last.bmp_submitted = 0;
+            }
         }
         goto done;
     }
@@ -1805,6 +2014,8 @@ int nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect v, float lift,
 
     if (t->ass) {
         s_last.bmp_start = INT64_MIN;
+        s_last.bmp_upscaled = 0;
+        s_last.bmp_submitted = 0;
         /* Keep ASS_HINTING_NONE for styled ASS (animations/vsfilter positioning),
          * and use light autohinting for plain text tracks (SRT/WebVTT). */
         const int want_hint = t->ass_raw ? ASS_HINTING_NONE : ASS_HINTING_LIGHT;
@@ -1830,8 +2041,10 @@ int nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect v, float lift,
                 box_grow(&all, p->dst_x, p->dst_y, p->dst_x + p->w, p->dst_y + p->h, panel_w, panel_h);
             }
             if (all.x1 <= all.x0 || all.y1 <= all.y0) {
-                upload(ctx, NULL, 0, 1);
-                s_last.drew = 0;
+                if (upload(ctx, NULL, 0, 1)) {
+                    s_last.drew = 0;
+                    changed = 1;
+                }
             } else {
                 sub_box boxes[2] = {all, {0, 0, 0, 0}};
                 int nboxes = 1, split = 0, mid2 = 0;
@@ -1879,10 +2092,11 @@ int nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect v, float lift,
                     sprites[nsp].sharp = 1;
                     nsp++;
                 }
-                upload(ctx, nsp ? sprites : NULL, nsp, 1);
-                s_last.drew = nsp > 0;
+                if (upload(ctx, nsp ? sprites : NULL, nsp, 1)) {
+                    s_last.drew = nsp > 0;
+                    changed = 1;
+                }
             }
-            changed = 1;
         }
     } else {
         /* Cues over for 30 s are freed (a 4K PGS cue is megabytes, a film has
@@ -1919,101 +2133,226 @@ int nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect v, float lift,
                 break;
             }
         const int64_t ev_start = idx >= 0 ? t->ev[idx].start : INT64_MIN;
+        const int src_w = t->dec && t->dec->width > 0 ? t->dec->width : t->src_w;
+        const int src_h = t->dec && t->dec->height > 0 ? t->dec->height : t->src_h;
+        const float sw = src_w > 0 ? (float)src_w : 1920.0f;
+        const float sh = src_h > 0 ? (float)src_h : 1080.0f;
+        /* Blu-ray PGS coordinates belong to a 16:9 graphics plane, not the
+         * cropped active film rect: mapping onto v squashes glyphs and shifts
+         * signs on 1.85:1 / 2.39:1 films. */
+        nuvio_rect dst = v;
+        if (!strcmp(t->info.codec, "hdmv_pgs_subtitle")) {
+            const float sar = sw / sh, car = (float)panel_w / (float)panel_h;
+            if (fabsf(sar - car) < 0.05f) {
+                dst = (nuvio_rect){0.0f, 0.0f, (float)panel_w, (float)panel_h};
+            } else {
+                const float k = fminf((float)panel_w / sw, (float)panel_h / sh);
+                dst.w = sw * k;
+                dst.h = sh * k;
+                dst.x = ((float)panel_w - dst.w) * 0.5f;
+                dst.y = ((float)panel_h - dst.h) * 0.5f;
+            }
+        }
+
         if (ev_start != s_last.bmp_start || layout_changed) {
+            const int prev_drew = s_last.drew;
+            const int64_t prev_bmp_start = s_last.bmp_start;
+            const int cur_session = s_session;
             if (idx < 0) {
-                upload(ctx, NULL, 0, 1);
+                if (upload(ctx, NULL, 0, 1)) {
+                    changed = prev_drew;
+                    s_last.drew = 0;
+                    s_last.bmp_start = ev_start;
+                    s_last.bmp_upscaled = 0;
+                    s_last.bmp_submitted = 0;
+                    pthread_mutex_lock(&s_pgs_lock);
+                    s_pgs_gen++;
+                    pgs_free_job(s_pgs_pending);
+                    s_pgs_pending = NULL;
+                    pgs_free_result(s_pgs_done);
+                    s_pgs_done = NULL;
+                    pthread_mutex_unlock(&s_pgs_lock);
+                }
             } else {
                 const bmp_event *e = &t->ev[idx];
-                const int src_w = t->dec && t->dec->width > 0 ? t->dec->width : t->src_w;
-                const int src_h = t->dec && t->dec->height > 0 ? t->dec->height : t->src_h;
-                const float sw = src_w > 0 ? (float)src_w : 1920.0f;
-                const float sh = src_h > 0 ? (float)src_h : 1080.0f;
-                /* Blu-ray PGS coordinates belong to a 16:9 graphics plane, not the
-                 * cropped active film rect: mapping onto v squashes glyphs and shifts
-                 * signs on 1.85:1 / 2.39:1 films. */
-                nuvio_rect dst = v;
-                if (!strcmp(t->info.codec, "hdmv_pgs_subtitle")) {
-                    const float sar = sw / sh, car = (float)panel_w / (float)panel_h;
-                    if (fabsf(sar - car) < 0.05f) {
-                        dst = (nuvio_rect){0.0f, 0.0f, (float)panel_w, (float)panel_h};
-                    } else {
-                        const float k = fminf((float)panel_w / sw, (float)panel_h / sh);
-                        dst.w = sw * k;
-                        dst.h = sh * k;
-                        dst.x = ((float)panel_w - dst.w) * 0.5f;
-                        dst.y = ((float)panel_h - dst.h) * 0.5f;
-                    }
-                }
                 const float kx = dst.w / sw, ky = dst.h / sh;
-                const float dy = -lift;     /* lift like text */
+                /* Bitmap subtitles (PGS/VobSub/DVB) stay pinned to their authored
+                 * coordinates when playback controls appear instead of lifting. */
+                const float dy = 0.0f;
                 nuvio_sub_sprite stack_sp[16];
                 nuvio_sub_sprite *sp = e->n <= 16 ? stack_sp
                                                   : (nuvio_sub_sprite *)malloc((size_t)e->n * sizeof *sp);
                 if (sp) {
-                    const int px_changed = ev_start != s_last.bmp_start ? 1 : 0;
-                    ui_image stack_up[16];
-                    ui_image *up = e->n <= 16 ? stack_up : (ui_image *)calloc((size_t)e->n, sizeof *up);
-                    if (up && e->n <= 16)
-                        memset(up, 0, (size_t)e->n * sizeof *up);
+                    const int px_changed = (ev_start != prev_bmp_start || layout_changed) ? 1 : 0;
+                    size_t total_up_px = 0;
+                    int any_upscale = 0;
+                    int nsp = 0;
                     for (int k = 0; k < e->n; k++) {
                         const bmp_rect *r = &e->r[k];
+                        if (!r->img.px || r->img.w <= 0 || r->img.h <= 0)
+                            continue;
                         const float dx = dst.x + r->x * kx;
                         const float ry = dst.y + r->y * ky + dy;
                         const float dw = r->img.w * kx;
                         const float dh = r->img.h * ky;
                         const int out_w = (int)lrintf(dw);
                         const int out_h = (int)lrintf(dh);
-                        const int want_upscale = r->img.w >= 2 && r->img.h >= 2 &&
-                                                 dw > (float)r->img.w * 1.15f && dh > (float)r->img.h * 1.15f &&
-                                                 out_w > 0 && out_h > 0 && out_w <= 4096 && out_h <= 2160 &&
-                                                 (size_t)out_w * (size_t)out_h <= 4u * 1024u * 1024u;
-                        if (up && want_upscale && px_changed &&
-                            pgs_upscale_sharp(&r->img, out_w, out_h, &up[k]) == 0) {
-                            sp[k].px = up[k].px;
-                            sp[k].w = out_w;
-                            sp[k].h = out_h;
-                            sp[k].dst_x = floorf(dx + 0.5f);
-                            sp[k].dst_y = floorf(ry + 0.5f);
-                            sp[k].dst_w = (float)out_w;
-                            sp[k].dst_h = (float)out_h;
-                            sp[k].sharp = 1;
-                        } else if (up && want_upscale && !px_changed) {
-                            sp[k].px = NULL;
-                            sp[k].w = out_w;
-                            sp[k].h = out_h;
-                            sp[k].dst_x = floorf(dx + 0.5f);
-                            sp[k].dst_y = floorf(ry + 0.5f);
-                            sp[k].dst_w = (float)out_w;
-                            sp[k].dst_h = (float)out_h;
-                            sp[k].sharp = 1;
+                        const int want_up = r->img.w >= 2 && r->img.h >= 2 &&
+                                            dw > (float)r->img.w * 1.15f && dh > (float)r->img.h * 1.15f &&
+                                            out_w > 0 && out_h > 0 && out_w <= 4096 && out_h <= 2160;
+                        if (want_up) {
+                            total_up_px += (size_t)out_w * (size_t)out_h;
+                            any_upscale = 1;
+                        }
+                        sp[nsp].px = r->img.px;
+                        sp[nsp].w = r->img.w;
+                        sp[nsp].h = r->img.h;
+                        sp[nsp].dst_x = dx;
+                        sp[nsp].dst_y = ry;
+                        sp[nsp].dst_w = dw;
+                        sp[nsp].dst_h = dh;
+                        sp[nsp].sharp = fabsf(dw - (float)r->img.w) < 0.05f &&
+                                        fabsf(dh - (float)r->img.h) < 0.05f &&
+                                        fabsf(dx - floorf(dx + 0.5f)) < 0.05f &&
+                                        fabsf(ry - floorf(ry + 0.5f)) < 0.05f;
+                        nsp++;
+                    }
+                    const int up_ok = upload(ctx, nsp ? sp : NULL, nsp, px_changed);
+                    if (sp != stack_sp)
+                        free(sp);
+                    if (up_ok) {
+                        changed = prev_drew || nsp > 0;
+                        s_last.drew = nsp > 0;
+                        s_last.bmp_start = ev_start;
+                        s_last.bmp_upscaled = 0;
+                        s_last.bmp_submitted = 0;
+
+                        /* Skip CPU upscale for huge multi-rect events or rapid/animated cues. */
+                        const int rapid = prev_bmp_start != INT64_MIN &&
+                                          ev_start > prev_bmp_start &&
+                                          (ev_start - prev_bmp_start) < PGS_ANIM_GAP_MS;
+                        const int next_rapid = (idx + 1 < t->nev) &&
+                                               (t->ev[idx + 1].start - ev_start) < PGS_ANIM_GAP_MS;
+                        if (any_upscale && !rapid && !next_rapid &&
+                            total_up_px > 0 && total_up_px <= PGS_EVENT_PIXEL_BUDGET && nsp > 0) {
+                            pgs_job *job = (pgs_job *)calloc(1, sizeof *job);
+                            if (job) {
+                                job->rects = (pgs_job_rect *)calloc((size_t)nsp, sizeof *job->rects);
+                                int jn = 0;
+                                if (job->rects) {
+                                    for (int k = 0; k < e->n && jn < nsp; k++) {
+                                        const bmp_rect *r = &e->r[k];
+                                        if (!r->img.px || r->img.w <= 0 || r->img.h <= 0)
+                                            continue;
+                                        pgs_job_rect *jr = &job->rects[jn];
+                                        if (ui_image_alloc(&jr->src, r->img.w, r->img.h) != 0)
+                                            break;
+                                        memcpy(jr->src.px, r->img.px,
+                                               (size_t)r->img.w * (size_t)r->img.h * 4u);
+                                        const float dx = dst.x + r->x * kx;
+                                        const float ry = dst.y + r->y * ky + dy;
+                                        const float dw = r->img.w * kx;
+                                        const float dh = r->img.h * ky;
+                                        jr->out_w = (int)lrintf(dw);
+                                        jr->out_h = (int)lrintf(dh);
+                                        jr->dst_x = dx;
+                                        jr->dst_y = ry;
+                                        jr->dst_w = dw;
+                                        jr->dst_h = dh;
+                                        jr->want_upscale = r->img.w >= 2 && r->img.h >= 2 &&
+                                                           dw > (float)r->img.w * 1.15f &&
+                                                           dh > (float)r->img.h * 1.15f &&
+                                                           jr->out_w > 0 && jr->out_h > 0 &&
+                                                           jr->out_w <= 4096 && jr->out_h <= 2160;
+                                        jr->exact_sharp = fabsf(dw - (float)r->img.w) < 0.05f &&
+                                                          fabsf(dh - (float)r->img.h) < 0.05f &&
+                                                          fabsf(dx - floorf(dx + 0.5f)) < 0.05f &&
+                                                          fabsf(ry - floorf(ry + 0.5f)) < 0.05f;
+                                        jn++;
+                                    }
+                                }
+                                if (jn == nsp) {
+                                    job->session = cur_session;
+                                    job->sel = sel;
+                                    job->ev_start = ev_start;
+                                    job->panel_w = panel_w;
+                                    job->panel_h = panel_h;
+                                    job->dst = dst;
+                                    job->n = jn;
+                                    pthread_mutex_lock(&s_pgs_lock);
+                                    if (!s_pgs_up) {
+                                        pthread_t th;
+                                        if (pthread_create(&th, NULL, pgs_worker, NULL) == 0) {
+                                            pthread_detach(th);
+                                            s_pgs_up = 1;
+                                        }
+                                    }
+                                    if (s_pgs_up) {
+                                        job->gen = ++s_pgs_gen;
+                                        pgs_free_job(s_pgs_pending);
+                                        s_pgs_pending = job;
+                                        pgs_free_result(s_pgs_done);
+                                        s_pgs_done = NULL;
+                                        pthread_cond_signal(&s_pgs_cond);
+                                        job = NULL;
+                                        s_last.bmp_submitted = 1;
+                                    }
+                                    pthread_mutex_unlock(&s_pgs_lock);
+                                }
+                                pgs_free_job(job);
+                            }
                         } else {
-                            sp[k].px = r->img.px;
-                            sp[k].w = r->img.w;
-                            sp[k].h = r->img.h;
-                            sp[k].dst_x = dx;
-                            sp[k].dst_y = ry;
-                            sp[k].dst_w = dw;
-                            sp[k].dst_h = dh;
-                            sp[k].sharp = fabsf(dw - (float)r->img.w) < 0.05f &&
-                                          fabsf(dh - (float)r->img.h) < 0.05f &&
-                                          fabsf(dx - floorf(dx + 0.5f)) < 0.05f &&
-                                          fabsf(ry - floorf(ry + 0.5f)) < 0.05f;
+                            s_last.bmp_upscaled = 1;
                         }
                     }
-                    upload(ctx, sp, e->n, px_changed);
-                    if (up) {
-                        for (int k = 0; k < e->n; k++)
-                            ui_image_free(&up[k]);
-                        if (up != stack_up)
-                            free(up);
+                }
+            }
+        } else if (idx >= 0 && s_last.bmp_submitted && !s_last.bmp_upscaled) {
+            /* Hot-swap upscaled sprites once the background worker finishes this cue. */
+            pgs_result *res = NULL;
+            pthread_mutex_lock(&s_pgs_lock);
+            if (s_pgs_done) {
+                if (s_pgs_done->session == s_session && s_pgs_done->sel == sel &&
+                    s_pgs_done->ev_start == ev_start &&
+                    s_pgs_done->panel_w == panel_w && s_pgs_done->panel_h == panel_h &&
+                    s_pgs_done->dst.x == dst.x && s_pgs_done->dst.y == dst.y &&
+                    s_pgs_done->dst.w == dst.w && s_pgs_done->dst.h == dst.h) {
+                    res = s_pgs_done;
+                    s_pgs_done = NULL;
+                } else {
+                    pgs_free_result(s_pgs_done);
+                    s_pgs_done = NULL;
+                }
+            }
+            pthread_mutex_unlock(&s_pgs_lock);
+            if (res) {
+                nuvio_sub_sprite stack_sp[16];
+                nuvio_sub_sprite *sp = res->n <= 16 ? stack_sp
+                                                    : (nuvio_sub_sprite *)malloc((size_t)res->n * sizeof *sp);
+                if (sp) {
+                    int nsp = 0;
+                    for (int k = 0; k < res->n; k++) {
+                        const pgs_result_rect *rr = &res->rects[k];
+                        if (!rr->valid || !rr->img.px || rr->out_w <= 0 || rr->out_h <= 0)
+                            continue;
+                        sp[nsp].px = rr->img.px;
+                        sp[nsp].w = rr->out_w;
+                        sp[nsp].h = rr->out_h;
+                        sp[nsp].dst_x = rr->dst_x;
+                        sp[nsp].dst_y = rr->dst_y;
+                        sp[nsp].dst_w = rr->dst_w;
+                        sp[nsp].dst_h = rr->dst_h;
+                        sp[nsp].sharp = rr->sharp;
+                        nsp++;
                     }
+                    if (nsp > 0 && upload(ctx, sp, nsp, 1))
+                        changed = 1;
                     if (sp != stack_sp)
                         free(sp);
                 }
+                pgs_free_result(res);
+                s_last.bmp_upscaled = 1;
             }
-            changed = s_last.drew || idx >= 0;
-            s_last.drew = idx >= 0;
-            s_last.bmp_start = ev_start;
         }
     }
 

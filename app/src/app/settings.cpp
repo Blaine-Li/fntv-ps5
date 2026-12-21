@@ -96,7 +96,7 @@ void write_local_file(const Local &l, const std::map<std::string, int> &quality,
     cJSON_AddNumberToObject(j, "audioDelayMs", l.audio_delay_ms);
     cJSON_AddBoolToObject(j, "nightMode", l.night_mode);
     cJSON_AddBoolToObject(j, "darkMode", l.dark_mode);
-    cJSON_AddBoolToObject(j, "hdmiBitstream", l.hdmi_bitstream);
+    cJSON_AddNumberToObject(j, "audioOutput", l.audio_output);
     cJSON_AddBoolToObject(j, "themeMusic", l.theme_music);
     cJSON_AddBoolToObject(j, "askVersion", l.ask_version);
     cJSON_AddBoolToObject(j, "checkUpdates", l.check_updates);
@@ -214,8 +214,8 @@ void load_local()
     if (const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "nightMode"))
         s_all.local.night_mode = cJSON_IsTrue(v);
     s_all.local.dark_mode = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "darkMode"));
-    if (const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "hdmiBitstream"))
-        s_all.local.hdmi_bitstream = cJSON_IsTrue(v);
+    if (const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "audioOutput"))
+        s_all.local.audio_output = std::clamp(jf::to_int<int>(cJSON_GetNumberValue(v)), 0, 2);
     if (const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "themeMusic"))
         s_all.local.theme_music = cJSON_IsTrue(v);
     if (const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "askVersion"))

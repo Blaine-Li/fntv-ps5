@@ -25,7 +25,7 @@ public:
         AppLanguage, HomePosters, LargePosterBadges, Ratings, DarkMode, ThemeMusic,
         Quality, Version, Buffer, Autoplay, StillWatching,
         Upscale, Refresh, VrAuto, VrAmbilight, VrSoftness,
-        AudioLang, AudioDelay, NightMode, Bitstream,
+        AudioLang, AudioDelay, NightMode, AudioOutput,
         SubMode, SubLang, SubSize, SubBackground,
         SkipIntro, SkipOutro, SkipRecap, SkipPreview, SkipCommercial,   /* "Hopp over": in segments::Type order */
         SeerrOn, SeerrUrl, SeerrAuth, SeerrAccount, SeerrImages, SeerrTest,

@@ -38,6 +38,8 @@
 #include "evo/services/PlaybackController.hpp"
 
 #include "evo_agc_runtime.h"
+#include "evo_audio_out.h"
+#include "evo_audio_resample.h"
 #include "evo_boot_log.h"
 #include "evo_boot_trace.h"
 #include "evo_playback.h"
@@ -72,6 +74,7 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 
 extern pp_playback g_pp_pb;
+extern "C" int evo_audio_channels;
 extern char nuvio_stream_headers[4096];
 extern char nuvio_stream_user_agent[512];
 extern "C" int nuvio_stream_live;   /* evo_stream_io: a live channel's open options */
@@ -130,11 +133,11 @@ void clear_sub_sprites()
     s_sub_sprites.clear();
 }
 
-void upload_sub_sprites(void *, const nuvio_sub_sprite *sprites, int count, int pixels_changed)
+int upload_sub_sprites(void *, const nuvio_sub_sprite *sprites, int count, int pixels_changed)
 {
     if (!sprites || count <= 0) {
         clear_sub_sprites();
-        return;
+        return 1;
     }
     if (!pixels_changed && (int)s_sub_sprites.size() == count) {
         for (int i = 0; i < count; i++) {
@@ -144,7 +147,7 @@ void upload_sub_sprites(void *, const nuvio_sub_sprite *sprites, int count, int 
             s_sub_sprites[i].h = sprites[i].dst_h;
             s_sub_sprites[i].sharp = sprites[i].sharp != 0;
         }
-        return;
+        return 1;
     }
     std::vector<SubSprite> next;
     next.reserve((size_t)count);
@@ -153,12 +156,18 @@ void upload_sub_sprites(void *, const nuvio_sub_sprite *sprites, int count, int 
         if (!src.px || src.w <= 0 || src.h <= 0)
             continue;
         gfx::Texture *tex = gfx::texture_from_pixels(src.px, src.w, src.h, src.w);
-        if (!tex)
-            continue;
+        if (!tex) {
+            for (SubSprite &sp : next)
+                gfx::texture_release(sp.tex);
+            return 0;   /* keep previous sprites on transient pool exhaustion */
+        }
         next.push_back({tex, src.dst_x, src.dst_y, src.dst_w, src.dst_h, src.sharp != 0});
     }
+    if (next.empty())
+        return 0;
     clear_sub_sprites();
     s_sub_sprites = std::move(next);
+    return 1;
 }
 
 void draw_sub_sprites()
@@ -627,9 +636,17 @@ std::vector<std::pair<std::string, std::string>> playback_stats(const Session &s
         const AVPixFmtDescriptor *pd = av_pix_fmt_desc_get((AVPixelFormat)p->format);
         const int dv = dolby_vision_profile(p);
         const char *range = p->color_trc == AVCOL_TRC_SMPTE2084 ? "HDR10" : p->color_trc == AVCOL_TRC_ARIB_STD_B67 ? "HLG" : "SDR";
-        std::snprintf(b, sizeof b, "%s%s  \xC2\xB7  %d-bit  \xC2\xB7  %s", range, dv ? (" + Dolby Vision " + std::to_string(dv)).c_str() : "",
-                      pd ? pd->comp[0].depth : 8, av_color_primaries_name(p->color_primaries) ? av_color_primaries_name(p->color_primaries) : "?");
+        const char *prim = av_color_primaries_name(p->color_primaries);
+        const char *cspace = av_color_space_name(p->color_space);
+        const char *crange = p->color_range == AVCOL_RANGE_JPEG ? T("Full")
+                             : p->color_range == AVCOL_RANGE_MPEG ? T("Begrenset")
+                                                                  : "?";
+        std::snprintf(b, sizeof b, "%s%s  \xC2\xB7  %d-bit  \xC2\xB7  %s", range,
+                      dv ? (" + Dolby Vision " + std::to_string(dv)).c_str() : "",
+                      pd ? pd->comp[0].depth : 8, prim ? prim : "?");
         v.push_back({T("Fargeområde"), b});
+        std::snprintf(b, sizeof b, "%s  \xC2\xB7  %s", cspace ? cspace : "?", crange);
+        v.push_back({T("Fargematrise"), b});
         v.push_back({T("Dekoder"), evo_pb_active_backend() == EVO_VDEC_BACKEND_NATIVE ? T("Maskinvare (sceVideodec2)")
                                                                                      : T("Programvare (FFmpeg)")});
         int w = 0, h = 0;
@@ -637,6 +654,15 @@ std::vector<std::pair<std::string, std::string>> playback_stats(const Session &s
         std::snprintf(b, sizeof b, "%d\xC3\x97%d  \xC2\xB7  %s", w, h, evo_agc_runtime_hdr_output_active() ? "HDR10" : "SDR");
         v.push_back({T("Skjerm"), b});
         v.push_back({T("Oppskalering"), upscale_name(evo_agc_upscale_label())});
+        pp_playback_stats ps{};
+        pp_playback_get_stats(&g_pp_pb, &ps);
+        v.push_back({T("Tapte bilder"), std::to_string((unsigned long long)ps.frames_late_dropped)});
+        const double ac = evo_pb_audio_clock_s();
+        const double vc = evo_pb_video_clock_s();
+        if (audio_stream_index >= 0 && vc > 0.0 && ac > 0.0) {
+            std::snprintf(b, sizeof b, "%+.1f ms", (ac - vc) * 1000.0);
+            v.push_back({T("A/V-synk"), b});
+        }
     }
     if (audio_stream_index >= 0 && audio_stream_index < (int)play_fmt->nb_streams) {
         const AVCodecParameters *p = play_fmt->streams[audio_stream_index]->codecpar;
@@ -652,10 +678,21 @@ std::vector<std::pair<std::string, std::string>> playback_stats(const Session &s
             a += b;
         }
         v.push_back({T("Lyd"), a});
-        if (jelly5_bs_active())   /* the TV or receiver decodes it */
+        if (jelly5_bs_active()) {   /* the TV or receiver decodes it */
             std::snprintf(b, sizeof b, T("HDMI-bitstr\xC3\xB8m (%s)"), jelly5_bs_name());
-        else
-            std::snprintf(b, sizeof b, T("PCM, %d kanaler"), p->ch_layout.nb_channels);
+        } else {
+            const int out_ch = evo_audio_channels > 0 ? evo_audio_channels : 2;
+            const char *fmt_name = evo_audio_port_float ? "float32" : "s16";
+            const bool dm = prospero_audio_resampler_downmixing() != 0;
+            const bool night = settings::get().local.night_mode;
+            std::string extra;
+            if (dm)
+                extra += std::string("  \xC2\xB7  ") + T("Nedmiks");
+            if (night)
+                extra += std::string("  \xC2\xB7  ") + T("Nattmodus");
+            std::snprintf(b, sizeof b, T("PCM %d kanaler  \xC2\xB7  %s  \xC2\xB7  48 kHz%s"), out_ch, fmt_name,
+                          extra.c_str());
+        }
         v.push_back({T("Utgang"), b});
     }
     return v;
@@ -1555,10 +1592,13 @@ extern "C" void nuvio_player_run(const char *json)
             s.st.sync_possible = s.st.sync_running || sync_possible(s);
             s.st.sync_result = s.sync_track == nuvio_subs_selected() ? s.sync_result : std::string();
             static double s_stats_at = 0;
-            if (s_osd.stats_shown() && now - s_stats_at >= 1.0) {
+            static bool s_info_was_open = false;
+            const bool info_open = s_osd.stats_shown() || s_osd.info_shown();
+            if (info_open && (!s_info_was_open || now - s_stats_at >= 1.0)) {
                 s_stats_at = now;
                 s.st.stats = playback_stats(s);
             }
+            s_info_was_open = info_open;
             if (!s.started) {
                 s.st.open_progress = evo_demux_prebuffer_progress();
                 s.st.open_stage = s.req.str("buffering", "Buffering\xE2\x80\xA6");

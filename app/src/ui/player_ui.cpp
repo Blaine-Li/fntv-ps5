@@ -296,7 +296,7 @@ static std::string speed_label()
 std::vector<PlayerUi::Button> PlayerUi::buttons() const
 {
     if (m_live) {   /* a channel: no episodes, chapters, speed or next; the channels instead */
-        std::vector<Button> b{Button::PlayPause, Button::Tracks};
+        std::vector<Button> b{Button::PlayPause, Button::Tracks, Button::Info};
         if (!m_channel)
             return b;   /* (a recording still being made) */
         b.insert(b.begin() + 1, Button::Channels);
@@ -312,6 +312,7 @@ std::vector<PlayerUi::Button> PlayerUi::buttons() const
         b.push_back(Button::Chapters);
     b.push_back(Button::Tracks);
     b.push_back(Button::Speed);
+    b.push_back(Button::Info);
     if (has_next())
         b.push_back(Button::Next);
     return b;
@@ -838,6 +839,11 @@ void PlayerUi::input_local(const nuvio_input_state &in, const NuvioStatus &st, s
         episodes_input(p, out);
         return;
     }
+    if (m_overlay == Overlay::Info) {
+        if (p & (NUVIO_BTN_CIRCLE | NUVIO_BTN_CROSS | NUVIO_BTN_L3))
+            m_overlay = Overlay::None;
+        return;
+    }
     if (m_overlay == Overlay::Channels) {
         channels_input(p, out);
         return;
@@ -973,6 +979,7 @@ void PlayerUi::input_local(const nuvio_input_state &in, const NuvioStatus &st, s
                 show_controls(now, Zone::Buttons);
                 break;
             }
+            case Button::Info: open_overlay(Overlay::Info); break;
             case Button::Next: out.push_back({OsdCmd::PlayNext}); break;
             case Button::Channels: open_overlay(Overlay::Channels); break;
             case Button::PrevChannel: zap(livetv::previous_channel(), out); break;
@@ -1041,7 +1048,8 @@ bool PlayerUi::wants_frame(const NuvioStatus &st)
     /* art::animating(): an image still loading or fading in (the episode stills). */
     /* (Auto-sync's progress in Tilpass undertekster moves on its own.) */
     const bool syncing = st.sync_running && m_overlay == Overlay::Tracks && m_style_open;
-    return moving || m_seeking || m_music || (second && (m_controls || m_card_since >= 0 || m_stats || syncing)) ||
+    return moving || m_seeking || m_music ||
+           (second && (m_controls || m_card_since >= 0 || m_stats || m_overlay == Overlay::Info || syncing)) ||
            a_loading.value > 0.f ||
            st.buffering || ((m_overlay != Overlay::None || a_next.value > 0.f || m_music) && art::animating());
 }
@@ -1319,6 +1327,7 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
         case Button::Chapters: return T("Kapitler");
         case Button::Speed: return speed_label();
         case Button::Tracks: return T("Lyd og undertekster");
+        case Button::Info: return T("Info");
         case Button::Next: return T("Neste episode");
         case Button::Channels: return T("Kanaler");
         case Button::PrevChannel: return T("Forrige kanal");
@@ -1351,6 +1360,7 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
         case Button::Chapters: label = T("Kapitler"); break;
         case Button::Speed: label = speed_label(); break;
         case Button::Tracks: label = T("Lyd og undertekster"); break;
+        case Button::Info: label = T("Info"); break;
         case Button::Next: label = T("Neste episode"); break;
         case Button::Channels: label = T("Kanaler"); break;
         case Button::PrevChannel: label = T("Forrige kanal"); break;
@@ -1383,6 +1393,9 @@ void PlayerUi::draw_controls(const NuvioStatus &st)
             break;
         case Button::Tracks:     /* a speech bubble with transparent subtitle lines */
             gfx::icon({ix, cy - 15, 30, 30}, gfx::Icon::Tracks, fg);
+            break;
+        case Button::Info:
+            gfx::icon({ix + 1, cy - 14, 28, 28}, gfx::Icon::Info, fg);
             break;
         case Button::Next:
             gfx::icon({ix + 1, cy - 14, 28, 28}, gfx::Icon::Next, fg);
@@ -2270,6 +2283,79 @@ void PlayerUi::draw_lyrics(const NuvioStatus &st, float x, float w, float top, f
     gfx::pop_scissor();
 }
 
+/* Info overlay: same glass sheet geometry as Tracks / Chapters, showing
+ * playback method, stream, video, audio, output port, drops, and A/V sync in two columns. */
+void PlayerUi::draw_info_overlay(const NuvioStatus &st, float a)
+{
+    const gfx::Rect r{160, 120, W - 320, H - 240};
+    glass(r, a);
+    const float title_w = gfx::text(r.x + 56, r.y + 86, T("Avspillingsinfo"), {gfx::Bold, 40}, alpha(kText, a));
+    gfx::text(r.x + 56 + title_w + 22, r.y + 86, m_req->header_title(), {gfx::Medium, 26, 900}, alpha(kText3, a));
+
+    struct Section {
+        std::string title;
+        std::vector<std::pair<std::string, std::string>> rows;
+    };
+    std::vector<Section> secs;
+    {
+        Section s;
+        s.title = T("Avspilling");
+        const std::string &m = m_req->play_method;
+        s.rows.push_back({T("Metode"), m == "DirectPlay" ? T("Direktespilling")
+                                       : m == "DirectStream" ? T("Direktestrøm")
+                                       : m == "Transcode" ? T("Transkodet av serveren") : m});
+        if (!m_req->transcode_reasons.empty())
+            s.rows.push_back({T("Hvorfor"), m_req->transcode_reasons});
+        secs.push_back(std::move(s));
+    }
+    for (const auto &kv : st.stats) {
+        if (!kv.first.empty() && kv.first[0] == '#') {
+            Section s;
+            s.title = kv.first.substr(1);
+            if (!secs.empty() && secs.back().title == s.title)
+                continue;
+            secs.push_back(std::move(s));
+        } else {
+            if (secs.empty())
+                secs.push_back({T("Avspilling"), {}});
+            secs.back().rows.push_back(kv);
+        }
+    }
+    /* Split into two balanced columns (Playback + Stream on left, Video + Audio on right). */
+    std::vector<Section> cols[2];
+    for (size_t i = 0; i < secs.size(); i++)
+        cols[i < 2 ? 0 : 1].push_back(secs[i]);
+
+    const float pad_x = 56, gap = 64;
+    const float col_w = (r.w - pad_x * 2 - gap) * 0.5f;
+    const float label_w = 188;
+    const float row_h = 44, head_h = 46, sec_gap = 28;
+    const float top = r.y + 146;
+    const float bottom = r.y + r.h - 92;
+
+    for (int ci = 0; ci < 2; ci++) {
+        const float cx = r.x + pad_x + ci * (col_w + gap);
+        float y = top;
+        for (const Section &sec : cols[ci]) {
+            if (y + head_h > bottom)
+                break;
+            gfx::text(cx, y + 26, sec.title, {gfx::SemiBold, 22}, alpha(kText3, a));
+            gfx::fill({cx, y + 36, col_w, 1}, alpha(0x28ffffffu, a));
+            y += head_h;
+            for (const auto &kv : sec.rows) {
+                if (y + row_h > bottom)
+                    break;
+                gfx::text(cx, y + 28, kv.first, {gfx::Medium, 22, label_w - 16}, alpha(kText3, a));
+                gfx::text(cx + col_w, y + 28, kv.second, {gfx::Medium, 22, col_w - label_w}, alpha(kText, a), 2);
+                y += row_h;
+            }
+            y += sec_gap;
+        }
+    }
+
+    draw_pad_hints(r.x + 56, r.y + r.h - 48, {{PadButton::Circle, T("Lukk")}}, 0, 26, a);
+}
+
 void PlayerUi::draw(const NuvioStatus &st)
 {
     if (!m_req)
@@ -2342,6 +2428,8 @@ void PlayerUi::draw(const NuvioStatus &st)
             draw_chapters(st, oa, dt);
         else if (m_overlay_drawn == Overlay::Channels)
             draw_channels(oa, dt);
+        else if (m_overlay_drawn == Overlay::Info)
+            draw_info_overlay(st, oa);
         gfx::pop_opacity();
     }
 

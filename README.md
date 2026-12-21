@@ -87,6 +87,10 @@ macOS 可用 `"$(brew --prefix)/bin/bash" scripts/build.sh --release` 确保使�
 
 应用将账号会话、设置和缓存保存在本地。它连接你指定的媒体服务器及已启用的 Seerr。使用图片直连 TMDB 或开启检查更新时，才会访问对应的服务。正式构建关闭开发 UDP 日志。
 
+## TODO
+
+- 长期终极方案：等将来具备 `amdllpc` 编译环境后，把 EWA + 方向滤波做成片元着色器，零 CPU 耗时、零 4K 纹理膨胀。
+
 ## 致谢与许可
 
 本项目源自 [Jelly5](https://github.com/02dnot/Jelly5)，并沿用 [Nuvio PS5](https://github.com/theghostonline/Nuvio-PS5)、[EVO Player](https://github.com/sainsaji/EVO-PLAYER-PS5) 和 [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk) 等项目的成果。其他贡献、依赖与原始版权声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

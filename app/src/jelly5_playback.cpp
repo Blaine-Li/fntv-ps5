@@ -1390,10 +1390,9 @@ static bool play_chain_tracks(jf::Client &client, jf::Item item, std::vector<jf:
     evo_audio_set_gain(1.0f);                                    /* full volume (a theme may have been playing) */
     evo_audio_set_speed(1.0f);                                   /* each playback starts at normal speed */
     evo_audio_set_night(settings::get().local.night_mode ? 1 : 0);   /* Innstillinger: Nattmodus */
-    /* Innstillinger: HDMI-bitstrøm. Night mode needs the sound decoded here, so it wins. */
-    jelly5_bs_set_allowed(settings::get().local.hdmi_bitstream && !settings::get().local.night_mode
-                              ? JELLY5_BS_AC3 | JELLY5_BS_EAC3 | JELLY5_BS_DTS
-                              : 0);
+    evo_audio_output_mode = settings::get().local.audio_output;
+    /* Standard PCM output (HDMI bitstream option removed in favor of normalized PCM). */
+    jelly5_bs_set_allowed(0);
 
     /* No cap on the chain: a playlist, an album on repeat or a binge plays on as
      * long as the viewer lets it. It cannot spin: a title that fails or is
