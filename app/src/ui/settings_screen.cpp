@@ -112,7 +112,6 @@ const char *label_of(int row)
                                   T("Buffer"),
                                   T("Spill neste episode automatisk"),
                                   T("Spør om du fortsatt ser på"),
-                                  T("Oppskalering"),
                                   T("Bildefrekvens"),
                                   T("Bytt til PS VR2 automatisk"),
                                   T("Ambilight i PS VR2"),
@@ -229,8 +228,6 @@ std::string SettingsScreen::value(Row r) const
     case Quality:
         return s.local.max_mbps == 0 ? T("Automatisk (maks)") : std::to_string(s.local.max_mbps) + " Mbit/s";
     case Version: return s.local.ask_version ? T("Spør hver gang") : T("Høyest oppløsning");
-    case Upscale:
-        return s.local.upscale == 1 ? T("Skarp") : s.local.upscale == 2 ? T("AI (Anime4K)") : T("Av");
     case Buffer:
         return s.local.buffer_s < 60 ? std::to_string(s.local.buffer_s) + " s"
                                      : std::to_string(s.local.buffer_s / 60) + " min";
@@ -340,11 +337,6 @@ void SettingsScreen::change(Row r, int dir)
     case Version:   /* a title with several versions: the best plays, or the list first */
         s.local.ask_version = !s.local.ask_version;
         settings::set_local(s.local);
-        break;
-    case Upscale:   /* Av, Skarp, AI (also set as each video starts) */
-        s.local.upscale = cycle(s.local.upscale, 3);
-        settings::set_local(s.local);
-        evo_agc_upscale_set_mode(s.local.upscale);
         break;
     case Buffer: {   /* 30 s, 1, 2, 5 min (from the next playback) */
         constexpr int n = sizeof settings::kBufferChoices / sizeof *settings::kBufferChoices;
@@ -582,7 +574,6 @@ void SettingsScreen::draw(double, float dt)
      * last row scrolls far enough to show them all. */
     std::vector<const char *> notes = {
         T("Lyd, undertekster og autoavspilling lagres på kontoen din på serveren og gjelder i alle appene du bruker med den."),
-        T("Oppskalering gjør video med lavere oppløsning enn TV-en skarpere (ikke HDR). AI er laget for animasjon."),
         T("Språk følger PS5-en, eller velg her."),
         T("飞牛影视 er fri programvare (GPL-3.0) og bygger på EVO Player og Nuvio PS5.")};
     if (seerr_service::config().enabled && seerr_service::config().tmdb_images)

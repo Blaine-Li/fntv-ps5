@@ -410,7 +410,7 @@ void *audio_output_thread(void *arg) {
                 continue;
             }
             /* Jelly5: align audio to first_video_pts_seconds once both are known
-             * after open/seek. For PCM within +/-2 s, trim early samples or prepend
+             * after open/seek. For PCM within +/-10 s, trim early samples or prepend
              * silent lead-in samples so sound and picture start together at t=0
              * with no early audio and no mid-playback video freeze. */
             const int bs = jelly5_bs_active();
@@ -420,10 +420,10 @@ void *audio_output_thread(void *arg) {
                 const double a0 = bs_first_us >= 0 ? (double)bs_first_us / 1000000.0
                                                    : first_audio_pts_seconds;
                 const double skew = a0 - first_video_pts_seconds;
-                if (!bs && skew < -0.002 && skew > -2.0) {
+                if (!bs && skew < -0.002 && skew > -10.0) {
                     trim_skip_samples = (long long)(-skew * 48000.0);
                     trim_empty_iters = 0;
-                } else if (!bs && skew > 0.002 && skew < 2.0) {
+                } else if (!bs && skew > 0.002 && skew < 10.0) {
                     lead_silence_samples = (long long)(skew * 48000.0);
                 } else if (skew > 0.015 && skew < 5.0 && video_rel < skew && video_stuck_iters < 125) {
                     /* Bitstream or large skew: hold with silence until video reaches it. */
@@ -486,8 +486,10 @@ void *audio_output_thread(void *arg) {
                 double discard_media = 0.0;
                 const evo_pcm_t *d = next_output_block(&discard_media);
                 if (!d) {
-                    if (++trim_empty_iters >= 125) {
+                    if (++trim_empty_iters >= 300) {
+                        atomic_fetch_add(&audio_clock_shift, -trim_skip_samples);
                         trim_skip_samples = 0;
+                        audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
                         break;
                     }
                     usleep(1000);
@@ -873,38 +875,42 @@ void *audio_decode_thread_func(void *arg) {
              * In MPEG-TS, PES packets carry PTS only every few packets; intermediate
              * packets have AV_NOPTS_VALUE. Discard them while the seek gate is active
              * rather than prematurely clearing the gate.
-             * The cap is the safety net for a container whose audio PTS does
-             * not share an origin with the seek target (a non-zero
-             * start_time): rather than mute the track, give up on the gate
-             * after a GOP's worth of packets and let everything through.
+             * TrueHD in Matroska carries ~1200 audio packets/s, so a 2000-packet
+             * cap was only ~1.67 s and leaked seconds of pre-target audio on long
+             * GOPs. Keep a 24000-packet cap (~20 s of TrueHD) when packets carry
+             * valid PTS, and a 2000-packet safety net when PTS is missing.
              */
             static double s_last_discard_target = -1.0;
-            static int s_dropped = 0;
+            static int s_dropped_pts = 0;
+            static int s_dropped_nopts = 0;
             static unsigned s_discard_gen = 0;
             const unsigned cur_gen = atomic_load(&s_reset_gen);
             if (cur_gen != s_discard_gen || audio_seek_discard_until != s_last_discard_target) {
                 s_discard_gen = cur_gen;
                 s_last_discard_target = audio_seek_discard_until;
-                s_dropped = 0;
+                s_dropped_pts = 0;
+                s_dropped_nopts = 0;
             }
 
             if (pkt_seconds >= 0.0) {
                 if (pkt_seconds < audio_seek_discard_until - 0.025 &&
-                    s_dropped < 2000) {
-                    s_dropped++;
+                    s_dropped_pts < 24000) {
+                    s_dropped_pts++;
                     av_packet_free(&pkt);
                     continue;
                 }
-                s_dropped = 0;
+                s_dropped_pts = 0;
+                s_dropped_nopts = 0;
                 s_last_discard_target = -1.0;
                 audio_seek_discard_until = -1.0;
             } else {
-                if (s_dropped < 2000) {
-                    s_dropped++;
+                if (s_dropped_nopts < 2000) {
+                    s_dropped_nopts++;
                     av_packet_free(&pkt);
                     continue;
                 }
-                s_dropped = 0;
+                s_dropped_pts = 0;
+                s_dropped_nopts = 0;
                 s_last_discard_target = -1.0;
                 audio_seek_discard_until = -1.0;
             }

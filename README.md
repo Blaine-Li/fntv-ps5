@@ -90,6 +90,12 @@ macOS 可用 `"$(brew --prefix)/bin/bash" scripts/build.sh --release` 确保使�
 ## TODO
 
 - 长期终极方案：等将来具备 `amdllpc` 编译环境后，把 EWA + 方向滤波做成片元着色器，零 CPU 耗时、零 4K 纹理膨胀。
+- 着色器内动态色彩矩阵 / 色域切换（BT.601 / BT.709 / BT.2020）：需具备 `amdllpc` 环境并取回或重写 `video_yuv_nv12*` / `video_yuv_p010*` 的 `.pipe` 源码。
+- GPU 运动自适应反交错（替代当前 8-bit 原地混合 `blend_fields()`，并支持 10-bit 隔行）：需具备 `amdllpc` 环境并重建视频 `.pipe` 着色器。
+- 高卡片液态玻璃与圆角统一由 `liquid_glass.pipe` / `liquid_glass_pq_out.pipe` 着色器绘制（替代当前的 9-slice 贴图方案）：需具备 `amdllpc` 环境重编 `.pipe.h`。
+- HDR10 静态元数据（Mastering Display / MaxCLL / MaxFALL）透传：取决于 PS5 显示输出接口（`sceVideoOut`）支持情况。
+- HDR10+（ST 2094-40）动态元数据：需解析 SEI 动态元数据并配合 PS5 端透传，或在 GPU 上改用新的 HDR `.pipe` 着色器做逐帧色调映射。
+- Dolby Vision Profile 7 增强层（EL / NAL 63）与动态 RPU（NAL 62）合成（当前硬解仅播 HDR10 基底层）：需增强层解码与 HDR 视频 `.pipe` 着色器合成。
 
 ## 致谢与许可
 

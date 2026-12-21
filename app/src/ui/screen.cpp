@@ -373,33 +373,139 @@ const gfx::Texture *launch_backdrop()
     return t;
 }
 
-/* Feiniu's horizontal mark and lettering, embedded as a transparent PNG. */
-static const gfx::Texture *wordmark()
+static float mitchell(float x)
 {
-    static const gfx::Texture *t = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        const ui_asset a = ui_asset_img_wordmark();
-        ui_image img;
-        if (a.data && ui_image_decode(a.data, a.size, kWordmarkWidth, kWordmarkHeight, &img) == 0) {
-            t = gfx::texture_from_image(&img);
-            ui_image_free(&img);
+    x = std::fabs(x);
+    if (x >= 2.f)
+        return 0.f;
+    const float x2 = x * x, x3 = x2 * x;
+    constexpr float B = 1.f / 3.f, C = 1.f / 3.f;
+    if (x < 1.f)
+        return ((12.f - 9.f * B - 6.f * C) * x3 + (-18.f + 12.f * B + 6.f * C) * x2 + (6.f - 2.f * B)) * (1.f / 6.f);
+    return ((-B - 6.f * C) * x3 + (6.f * B + 30.f * C) * x2 + (-12.f * B - 48.f * C) * x + (8.f * B + 24.f * C)) *
+           (1.f / 6.f);
+}
+
+/* Separable premultiplied-alpha Mitchell-Netravali downsampler so the embedded
+ * wordmark renders 1:1 on panel pixels without mipmap-less GPU aliasing. */
+static bool downsample_wordmark(const ui_image &src, int dst_w, int dst_h, ui_image *out)
+{
+    if (!src.px || src.w <= 0 || src.h <= 0 || dst_w <= 0 || dst_h <= 0 || ui_image_alloc(out, dst_w, dst_h) != 0)
+        return false;
+    const float sx = std::max(1.f, (float)src.w / (float)dst_w);
+    const float sy = std::max(1.f, (float)src.h / (float)dst_h);
+    const float rx = 2.f * sx, ry = 2.f * sy;
+    std::vector<float> tmp((size_t)src.h * (size_t)dst_w * 4u, 0.f);
+    for (int x = 0; x < dst_w; x++) {
+        const float cx = (x + 0.5f) * (float)src.w / (float)dst_w - 0.5f;
+        const int x0 = std::max(0, (int)std::floor(cx - rx));
+        const int x1 = std::min(src.w - 1, (int)std::ceil(cx + rx));
+        std::vector<float> wx((size_t)(x1 - x0 + 1));
+        float wsum = 0.f;
+        for (int xx = x0; xx <= x1; xx++) {
+            const float w = mitchell((xx - cx) / sx);
+            wx[(size_t)(xx - x0)] = w;
+            wsum += w;
+        }
+        const float inv = wsum != 0.f ? 1.f / wsum : 0.f;
+        for (int y = 0; y < src.h; y++) {
+            float r = 0.f, g = 0.f, b = 0.f, a = 0.f;
+            const uint32_t *row = src.px + (size_t)y * (size_t)src.w;
+            for (int xx = x0; xx <= x1; xx++) {
+                const float w = wx[(size_t)(xx - x0)] * inv;
+                const uint32_t p = row[xx];
+                const uint32_t pa = p >> 24;
+                if (pa <= 6)
+                    continue;
+                r += (float)(p & 0xff) * w;
+                g += (float)((p >> 8) & 0xff) * w;
+                b += (float)((p >> 16) & 0xff) * w;
+                a += (float)pa * w;
+            }
+            float *d = tmp.data() + ((size_t)y * (size_t)dst_w + (size_t)x) * 4u;
+            d[0] = r; d[1] = g; d[2] = b; d[3] = a;
         }
     }
+    for (int y = 0; y < dst_h; y++) {
+        const float cy = (y + 0.5f) * (float)src.h / (float)dst_h - 0.5f;
+        const int y0 = std::max(0, (int)std::floor(cy - ry));
+        const int y1 = std::min(src.h - 1, (int)std::ceil(cy + ry));
+        std::vector<float> wy((size_t)(y1 - y0 + 1));
+        float wsum = 0.f;
+        for (int yy = y0; yy <= y1; yy++) {
+            const float w = mitchell((yy - cy) / sy);
+            wy[(size_t)(yy - y0)] = w;
+            wsum += w;
+        }
+        const float inv = wsum != 0.f ? 1.f / wsum : 0.f;
+        for (int x = 0; x < dst_w; x++) {
+            float r = 0.f, g = 0.f, b = 0.f, a = 0.f;
+            for (int yy = y0; yy <= y1; yy++) {
+                const float w = wy[(size_t)(yy - y0)] * inv;
+                const float *s = tmp.data() + ((size_t)yy * (size_t)dst_w + (size_t)x) * 4u;
+                r += s[0] * w; g += s[1] * w; b += s[2] * w; a += s[3] * w;
+            }
+            const int ai = (int)std::lround(std::max(0.f, std::min(255.f, a)));
+            const float af = (float)ai;
+            const int ri = (int)std::lround(std::max(0.f, std::min(af, r)));
+            const int gi = (int)std::lround(std::max(0.f, std::min(af, g)));
+            const int bi = (int)std::lround(std::max(0.f, std::min(af, b)));
+            out->px[(size_t)y * (size_t)dst_w + (size_t)x] =
+                (uint32_t)ri | ((uint32_t)gi << 8) | ((uint32_t)bi << 16) | ((uint32_t)ai << 24);
+        }
+    }
+    return true;
+}
+
+/* Feiniu's horizontal mark and lettering, embedded as a transparent PNG.
+ * Cached per exact panel pixel size (Home, Login, Screensaver) so it is drawn 1:1. */
+static const gfx::Texture *wordmark(int pw, int ph)
+{
+    struct Entry {
+        int w, h;
+        gfx::Texture *tex;
+    };
+    static std::vector<Entry> s_cache;
+    for (const Entry &e : s_cache)
+        if (e.w == pw && e.h == ph)
+            return e.tex;
+    if (s_cache.size() >= 4)
+        return s_cache.back().tex;
+    const ui_asset a = ui_asset_img_wordmark();
+    ui_image raw{};
+    if (!a.data || ui_image_decode(a.data, a.size, kWordmarkWidth, kWordmarkHeight, &raw) != 0)
+        return nullptr;
+    gfx::Texture *t = nullptr;
+    if (pw < raw.w || ph < raw.h) {
+        ui_image scaled{};
+        if (downsample_wordmark(raw, pw, ph, &scaled)) {
+            t = gfx::texture_from_image(&scaled);
+            ui_image_free(&scaled);
+        }
+    }
+    if (!t)
+        t = gfx::texture_from_image(&raw);
+    ui_image_free(&raw);
+    if (t)
+        s_cache.push_back({pw, ph, t});
     return t;
 }
 
 float draw_brand(float x, float baseline, float size, float opacity, bool glow)
 {
-    const gfx::Texture *t = wordmark();
+    const float h = size * kWordmarkScale, w = brand_width(size);
+    const float s = gfx::scale();
+    const int pw = std::max(1, (int)std::lround(w * s));
+    const int ph = std::max(1, (int)std::lround(h * s));
+    const gfx::Texture *t = wordmark(pw, ph);
     if (!t) {   /* the asset failed: plain type */
         return gfx::text(x, baseline, T("飞牛影视"), {gfx::Bold, size}, alpha(kText, opacity));
     }
-    const float h = size * kWordmarkScale, w = brand_width(size);
-    const gfx::Rect r{x, baseline - h * kWordmarkBaseline, w, h};
+    const float rx = std::round(x * s) / s;
+    const float ry = std::round((baseline - h * kWordmarkBaseline) * s) / s;
+    const gfx::Rect r{rx, ry, (float)pw / s, (float)ph / s};
     (void)glow;   /* the wordmark carries its own soft light */
-    gfx::image(r, t, opacity, 0, false);
+    gfx::image_sharp(r, t, opacity);
     return w;
 }
 

@@ -91,7 +91,6 @@ void write_local_file(const Local &l, const std::map<std::string, int> &quality,
     cJSON_AddBoolToObject(j, "homePosters", l.home_posters);
     cJSON_AddBoolToObject(j, "largePosterBadges", l.large_poster_badges);
     cJSON_AddBoolToObject(j, "showRatings", l.show_ratings);
-    cJSON_AddNumberToObject(j, "upscale", l.upscale);
     cJSON_AddNumberToObject(j, "bufferSeconds", l.buffer_s);
     cJSON_AddNumberToObject(j, "audioDelayMs", l.audio_delay_ms);
     cJSON_AddBoolToObject(j, "nightMode", l.night_mode);
@@ -224,9 +223,6 @@ void load_local()
         s_all.local.check_updates = cJSON_IsTrue(v);
     const int delay = jf::to_int<int>(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(j, "audioDelayMs")));
     s_all.local.audio_delay_ms = std::max(-500, std::min(500, delay));
-    s_all.local.upscale = jf::to_int<int>(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(j, "upscale")));
-    if (s_all.local.upscale < 0 || s_all.local.upscale > 2)
-        s_all.local.upscale = 0;
     const int buffer = jf::to_int<int>(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(j, "bufferSeconds")));
     s_all.local.buffer_s = 30;   /* (missing or not a choice: the old fixed 30 s) */
     for (int c : kBufferChoices)

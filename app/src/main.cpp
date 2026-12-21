@@ -276,8 +276,17 @@ void av_log_to_boot_log(void *, int level, const char *fmt, va_list vl)
     while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
         line[--n] = '\0';
     /* Every JSON request over avio ends this way (no Content-Length): not news. */
-    if (n && !std::strstr(line, "Stream ends prematurely"))
-        evo_bt("ffmpeg[%d]: %s", level, line);
+    if (!n || std::strstr(line, "Stream ends prematurely"))
+        return;
+    /* TrueHD logs this for every non-major-sync packet after a flush; rate-limit. */
+    if (std::strstr(line, "Stream parameters not seen")) {
+        static double s_last_param_log = -10.0;
+        const double t = now_s();
+        if (t - s_last_param_log < 5.0)
+            return;
+        s_last_param_log = t;
+    }
+    evo_bt("ffmpeg[%d]: %s", level, line);
 }
 
 /* The app's start, as the linker lays it out (for the crash report's offsets).

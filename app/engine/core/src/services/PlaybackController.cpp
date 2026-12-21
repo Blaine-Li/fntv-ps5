@@ -618,9 +618,35 @@ bool PlaybackController::startPlaybackSource(const PlaybackSource& source,
      * decodable video stream costs a frame-rate estimate, not the file.
      */
     SIO_STAGE("P8_02a_PRE_FIND_INFO", nullptr);
+    /* Avoid full software pixel decode during stream probing when the container
+     * header already carries geometry and extradata (prevents FFmpeg H.264 probe
+     * decode from tripping PS5 SYSTEM_XO_VIOLATION on hardware-decoded streams). */
+    AVDictionary** probe_opts = nullptr;
+    unsigned int probe_n = 0;
+    if (play_fmt && play_fmt->nb_streams > 0) {
+        probe_n = play_fmt->nb_streams;
+        probe_opts = static_cast<AVDictionary**>(std::calloc(probe_n, sizeof(AVDictionary*)));
+        if (probe_opts) {
+            for (unsigned int i = 0; i < probe_n; ++i) {
+                const AVStream* st = play_fmt->streams[i];
+                const AVCodecParameters* cp = st ? st->codecpar : nullptr;
+                if (cp && cp->codec_type == AVMEDIA_TYPE_VIDEO &&
+                    cp->width > 0 && cp->height > 0 && cp->extradata_size > 0) {
+                    av_dict_set(&probe_opts[i], "skip_frame", "all", 0);
+                    av_dict_set(&probe_opts[i], "skip_loop_filter", "all", 0);
+                    av_dict_set(&probe_opts[i], "skip_idct", "all", 0);
+                }
+            }
+        }
+    }
     evo_stream_io_set_deadline(m_streamIo, kProbeDeadlineSeconds);
-    const int find_rc = avformat_find_stream_info(play_fmt, nullptr);
+    const int find_rc = avformat_find_stream_info(play_fmt, probe_opts);
     evo_stream_io_set_deadline(m_streamIo, 0.0);
+    if (probe_opts) {
+        for (unsigned int i = 0; i < probe_n; ++i)
+            av_dict_free(&probe_opts[i]);
+        std::free(probe_opts);
+    }
     const bool probe_timed_out = evo_stream_io_deadline_expired(m_streamIo) != 0;
     {
         char d[64];
