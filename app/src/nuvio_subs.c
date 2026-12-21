@@ -2270,6 +2270,7 @@ int nuvio_subs_render_gpu(int64_t pts_us, nuvio_rect v, float lift,
                                                           fabsf(ry - floorf(ry + 0.5f)) < 0.05f;
                                         jn++;
                                     }
+                                    job->n = jn;
                                 }
                                 if (jn == nsp) {
                                     job->session = cur_session;

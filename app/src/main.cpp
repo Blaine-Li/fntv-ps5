@@ -292,6 +292,7 @@ void crash_handler(int sig, siginfo_t *si, void *ctx)
         signal(sig, SIG_DFL);
         return;
     }
+#ifdef JELLY5_LOG_HOST
     evo_bt("jelly5: CRASH signal=%d addr=%p", sig, si ? si->si_addr : nullptr);
     /* Where: the faulting instruction and the code addresses on the stack, as
      * offsets into the app (llvm-symbolizer --obj=build/llvm-pie.elf 0x...). An
@@ -314,7 +315,7 @@ void crash_handler(int sig, siginfo_t *si, void *ctx)
         char line[512];
         int n = std::snprintf(line, sizeof line, "jelly5: crash at %s%#lx; stack:", rip >= lo && rip < hi ? "+" : "",
                               (unsigned long)(rip >= lo && rip < hi ? rip - lo : rip));
-        if (rsp && top > rsp) {
+        if (base && rsp >= (uintptr_t)base && top > rsp && (rsp & (sizeof(uintptr_t) - 1)) == 0) {
             const uintptr_t *sp = (const uintptr_t *)rsp;
             const size_t words = std::min<size_t>(1024, (top - rsp) / sizeof(uintptr_t));
             for (size_t i = 0, found = 0; i < words && found < 24 && n < (int)sizeof line - 16; i++)
@@ -327,6 +328,7 @@ void crash_handler(int sig, siginfo_t *si, void *ctx)
         }
         evo_bt("%s", line);
     }
+#endif
     evo_boot_log_flush();
     signal(sig, SIG_DFL);   /* re-fault so the kernel writes its crash report */
 }
@@ -337,7 +339,7 @@ void install_crash_handler()
     std::memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = crash_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGBUS, &sa, nullptr);
     sigaction(SIGABRT, &sa, nullptr);
