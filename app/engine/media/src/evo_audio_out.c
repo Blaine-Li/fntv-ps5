@@ -98,6 +98,7 @@ static atomic_int audio_queue_count;
 static volatile float s_speed = 1.0f;
 static volatile float s_play_speed = 1.0f;
 static atomic_int s_align_pending;
+static atomic_uint s_reset_gen;
 static int s_tempo_flush;
 static int s_dsp_reset;
 static int s_frac_reset;
@@ -144,6 +145,7 @@ void evo_audio_reset_queue(void)
     audio_clock_seconds = 0.0;
     first_audio_pts_seconds = -1.0;
     atomic_store(&s_align_pending, 0);
+    atomic_fetch_add(&s_reset_gen, 1u);
 }
 /* Set by the resume path (PlaybackController::open): that seek lands on the
  * keyframe before the saved position, not on it, and nothing drops the run-up
@@ -278,6 +280,7 @@ void *audio_output_thread(void *arg) {
      */
     double video_rel_at_wait = -1.0;
     int    video_stuck_iters = 0;
+    unsigned seen_reset_gen = atomic_load(&s_reset_gen);
     while (__atomic_load_n(&audio_thread_running, __ATOMIC_RELAXED)) {
         /* Mark busy before sampling the hold so the seeker can trust a
          * parked worker to check the hold again before touching the queue. */
@@ -322,6 +325,12 @@ void *audio_output_thread(void *arg) {
             else
                 usleep(2000);
             continue;
+        }
+        const unsigned cur_gen = atomic_load(&s_reset_gen);
+        if (cur_gen != seen_reset_gen) {
+            seen_reset_gen = cur_gen;
+            video_rel_at_wait = -1.0;
+            video_stuck_iters = 0;
         }
         if (screen == 2 && !player_paused && audio_handle >= 1) {
             /*
@@ -416,6 +425,8 @@ void *audio_output_thread(void *arg) {
                     atomic_fetch_add(&audio_clock_shift, (long long)((video_rel < skew ? video_rel : skew) * 48000.0));
                 else if (skew < -0.015 && skew > -5.0)
                     atomic_fetch_add(&audio_clock_shift, (long long)(skew * 48000.0));
+                audio_clock_seconds = (double)(audio_samples_played + atomic_load(&audio_clock_shift)) / 48000.0;
+                video_stuck_iters = 0;
                 atomic_store(&s_align_pending, 0);
                 if (fabs(skew) > 0.015)
                     evo_bt("%s: sync a=%.3f v=%.3f skew=%+.3f s vrel=%.3f",
@@ -813,7 +824,10 @@ void *audio_decode_thread_func(void *arg) {
              */
             static double s_last_discard_target = -1.0;
             static int s_dropped = 0;
-            if (audio_seek_discard_until != s_last_discard_target) {
+            static unsigned s_discard_gen = 0;
+            const unsigned cur_gen = atomic_load(&s_reset_gen);
+            if (cur_gen != s_discard_gen || audio_seek_discard_until != s_last_discard_target) {
+                s_discard_gen = cur_gen;
                 s_last_discard_target = audio_seek_discard_until;
                 s_dropped = 0;
             }

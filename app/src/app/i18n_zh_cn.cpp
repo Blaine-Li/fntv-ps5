@@ -572,6 +572,8 @@ const std::unordered_map<std::string, const char *> &chinese_simplified_table()
         {"Stereo 2.0", "立体声 2.0"},
         {"Surround 7.1", "环绕声 7.1"},
         {"Automatisk (etter kilde)", "自动（按片源）"},
+        {"standard", "默认"},
+        {"Begrenset (standard)", "有限范围（默认）"},
     };
     return t;
 }

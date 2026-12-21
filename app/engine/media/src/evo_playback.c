@@ -743,6 +743,17 @@ volatile double evo_av_offset_s = 0.0;
 void evo_pb_set_av_offset(double seconds) { evo_av_offset_s = seconds; }
 double evo_pb_audio_clock_s(void)   { return (double)audio_clock_seconds; }
 double evo_pb_video_clock_s(void)   { return video_clock_seconds; }
+int evo_pb_av_sync_ms(double *out_ms)
+{
+    if (!out_ms || first_video_pts_seconds < 0.0 || video_clock_seconds <= 0.0)
+        return 0;
+    const double video_rel = video_clock_seconds - first_video_pts_seconds;
+    if (video_rel < 0.0)
+        return 0;
+    const double audio_rel = (double)audio_clock_seconds - evo_av_offset_s;
+    *out_ms = (audio_rel - video_rel) * 1000.0;
+    return 1;
+}
 long long evo_pb_video_keys_sent(void) { return video_keys_sent; }
 double evo_pb_video_fps(void)       { return video_fps; }
 int evo_pb_active_backend(void)     { return (int)evo_vdec_active(g_vdec); }

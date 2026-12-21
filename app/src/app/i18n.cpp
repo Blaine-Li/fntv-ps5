@@ -397,6 +397,8 @@ const std::unordered_map<std::string, const char *> &english_table()
         {"Stereo 2.0", "Stereo 2.0"},
         {"Surround 7.1", "Surround 7.1"},
         {"Automatisk (etter kilde)", "Automatic (match source)"},
+        {"standard", "default"},
+        {"Begrenset (standard)", "Limited (default)"},
     };
     return t;
 }

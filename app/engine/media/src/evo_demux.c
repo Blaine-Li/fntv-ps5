@@ -394,7 +394,7 @@ static int prospero_process_seek_request(void) {
          * from the target and the picture resumes without waiting for audio.
          */
         if (target_seconds > 0.05)
-            audio_seek_discard_until = target_seconds;
+            audio_seek_discard_until = (double)evo_demux_seek_target_us(target_seconds) / 1000000.0;
         else
             audio_seek_discard_until = -1.0;
 

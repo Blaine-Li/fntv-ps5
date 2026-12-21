@@ -635,17 +635,26 @@ std::vector<std::pair<std::string, std::string>> playback_stats(const Session &s
         v.push_back({T("Video"), b});
         const AVPixFmtDescriptor *pd = av_pix_fmt_desc_get((AVPixelFormat)p->format);
         const int dv = dolby_vision_profile(p);
+        const bool is_hdr = p->color_trc == AVCOL_TRC_SMPTE2084 || p->color_trc == AVCOL_TRC_ARIB_STD_B67;
         const char *range = p->color_trc == AVCOL_TRC_SMPTE2084 ? "HDR10" : p->color_trc == AVCOL_TRC_ARIB_STD_B67 ? "HLG" : "SDR";
-        const char *prim = av_color_primaries_name(p->color_primaries);
-        const char *cspace = av_color_space_name(p->color_space);
+        const char *prim = p->color_primaries != AVCOL_PRI_UNSPECIFIED ? av_color_primaries_name(p->color_primaries) : nullptr;
+        std::string prim_str = prim ? prim
+                               : is_hdr ? (std::string("bt2020 (") + T("standard") + ")")
+                               : (p->height > 0 && p->height <= 576) ? (std::string("smpte170m (") + T("standard") + ")")
+                                                                     : (std::string("bt709 (") + T("standard") + ")");
+        const char *cspace = p->color_space != AVCOL_SPC_UNSPECIFIED ? av_color_space_name(p->color_space) : nullptr;
+        std::string cspace_str = cspace ? cspace
+                                 : is_hdr ? (std::string("bt2020nc (") + T("standard") + ")")
+                                 : (p->height > 0 && p->height <= 576) ? (std::string("smpte170m (") + T("standard") + ")")
+                                                                       : (std::string("bt709 (") + T("standard") + ")");
         const char *crange = p->color_range == AVCOL_RANGE_JPEG ? T("Full")
                              : p->color_range == AVCOL_RANGE_MPEG ? T("Begrenset")
-                                                                  : "?";
+                                                                  : T("Begrenset (standard)");
         std::snprintf(b, sizeof b, "%s%s  \xC2\xB7  %d-bit  \xC2\xB7  %s", range,
                       dv ? (" + Dolby Vision " + std::to_string(dv)).c_str() : "",
-                      pd ? pd->comp[0].depth : 8, prim ? prim : "?");
+                      pd ? pd->comp[0].depth : 8, prim_str.c_str());
         v.push_back({T("Fargeområde"), b});
-        std::snprintf(b, sizeof b, "%s  \xC2\xB7  %s", cspace ? cspace : "?", crange);
+        std::snprintf(b, sizeof b, "%s  \xC2\xB7  %s", cspace_str.c_str(), crange);
         v.push_back({T("Fargematrise"), b});
         v.push_back({T("Dekoder"), evo_pb_active_backend() == EVO_VDEC_BACKEND_NATIVE ? T("Maskinvare (sceVideodec2)")
                                                                                      : T("Programvare (FFmpeg)")});
@@ -657,10 +666,9 @@ std::vector<std::pair<std::string, std::string>> playback_stats(const Session &s
         pp_playback_stats ps{};
         pp_playback_get_stats(&g_pp_pb, &ps);
         v.push_back({T("Tapte bilder"), std::to_string((unsigned long long)ps.frames_late_dropped)});
-        const double ac = evo_pb_audio_clock_s();
-        const double vc = evo_pb_video_clock_s();
-        if (audio_stream_index >= 0 && vc > 0.0 && ac > 0.0) {
-            std::snprintf(b, sizeof b, "%+.1f ms", (ac - vc) * 1000.0);
+        double sync_ms = 0.0;
+        if (audio_stream_index >= 0 && evo_pb_av_sync_ms(&sync_ms)) {
+            std::snprintf(b, sizeof b, "%+.1f ms", sync_ms);
             v.push_back({T("A/V-synk"), b});
         }
     }

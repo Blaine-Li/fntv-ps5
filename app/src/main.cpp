@@ -282,8 +282,10 @@ void av_log_to_boot_log(void *, int level, const char *fmt, va_list vl)
 
 /* The app's start, as the linker lays it out (for the crash report's offsets).
  * Its code is the first segment, about 24 MB: offsets under 32 MB are code. */
+#ifdef JELLY5_LOG_HOST
 extern "C" char __ehdr_start[] __attribute__((weak));
 constexpr uintptr_t kCodeSpan = 32u << 20;
+#endif
 
 void crash_handler(int sig, siginfo_t *si, void *ctx)
 {

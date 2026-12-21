@@ -43,6 +43,7 @@ double evo_pb_duration_s(void);
 double evo_pb_audio_clock_s(void);
 void   evo_pb_set_av_offset(double seconds);  /* Jelly5: audio delay, s (>0: sound arrives late) */
 double evo_pb_video_clock_s(void);    /* raw video presentation clock (s)    */
+int    evo_pb_av_sync_ms(double *out_ms); /* audio_rel - video_rel in ms (0 if unanchored) */
 long long evo_pb_video_keys_sent(void); /* keyframes handed to the decoder */
 double evo_pb_video_fps(void);        /* 0 until a stream is open            */
 void   evo_pb_queue_depth(int *vpkts, int *apkts, int *ablocks);  /* debug overlay */
