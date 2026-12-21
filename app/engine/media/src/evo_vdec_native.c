@@ -1236,6 +1236,8 @@ struct evo_vdec_native {
     size_t   frame_size;
 
     uint32_t disp_w, disp_h;
+    int      open_w, open_h;
+    int      hevc_probe_inband; /* 1 when HEVC opened without profile/bit_depth metadata */
     unsigned au_ring;
     unsigned dec_calls;
     unsigned dec_fails;
@@ -1591,9 +1593,14 @@ static unsigned ps_ue(ps_bits *b)
     return ((1u << lz) - 1) + ps_u(b, lz);
 }
 
-static void hevc_skip_ptl(ps_bits *b, unsigned subs)
+static void hevc_skip_ptl(ps_bits *b, unsigned subs, int *profile_idc)
 {
-    ps_u(b, 32); ps_u(b, 32); ps_u(b, 32);       /* general PTL, 96 bits */
+    ps_u(b, 2);                                   /* general_profile_space */
+    ps_u(b, 1);                                   /* general_tier_flag */
+    const unsigned pidc = ps_u(b, 5);             /* general_profile_idc */
+    if (profile_idc && !b->err)
+        *profile_idc = (int)pidc;
+    ps_u(b, 24); ps_u(b, 32); ps_u(b, 32);        /* rest of 96-bit general PTL */
     unsigned prof[8] = {0}, lvl[8] = {0};
     for (unsigned i = 0; i < subs && i < 8; i++) {
         prof[i] = ps_u(b, 1);
@@ -1622,7 +1629,7 @@ static unsigned hevc_ps_id(int type, const uint8_t *payload, int len)
     ps_u(&b, 4);
     const unsigned subs = ps_u(&b, 3);
     ps_u(&b, 1);
-    hevc_skip_ptl(&b, subs);
+    hevc_skip_ptl(&b, subs, NULL);
     return ps_ue(&b);
 }
 
@@ -1849,8 +1856,9 @@ static int decode_one(evo_vdec_native *n, const uint8_t *au, int size,
 
     uint8_t *slot_mem = n->input_mem + (size_t)islot * INPUT_SLOT_BYTES;
     if (n->desc->codec_type == SCE_VIDEODEC2_CODEC_HEVC) {
+        const int orig_au_size = size;
         int stripped = 0, dups = 0;
-        size = hevc_copy_base_layer(slot_mem, au, size, &stripped, &dups);
+        size = hevc_copy_base_layer(slot_mem, au, orig_au_size, &stripped, &dups);
         if ((stripped || dups) && !n->dv_strip_logged) {
             n->dv_strip_logged = 1;
             note("EVO vdec native: HEVC AU cleaned - %d NAL unit(s) of type 48-63 "
@@ -1859,11 +1867,30 @@ static int decode_one(evo_vdec_native *n, const uint8_t *au, int size,
         }
         if (size <= 0)
             return 0;
-        if (!n->first_valid_logged && hevc_au_check_inband(n, slot_mem, size)) {
-            evo_vdec_tiled_declined = 1;
-            n->fatal = 1;
-            g_pb_decode_fatal = 1;
-            return -1;
+        if (!n->first_valid_logged) {
+            const int ib = hevc_au_check_inband(n, slot_mem, size);
+            if (ib == 1) {
+                evo_vdec_tiled_declined = 1;
+                n->fatal = 1;
+                g_pb_decode_fatal = 1;
+                return -1;
+            }
+            if (ib == 2) {
+                n->fatal = 1;
+                g_pb_decode_fatal = 1;
+                return -1;
+            }
+            if (ib == 3) {
+                islot = n->au_ring % PIPELINE_BUFFER_COUNT;
+                fslot = pick_frame_slot(n);
+                n->au_ring++;
+                slot_mem = n->input_mem + (size_t)islot * INPUT_SLOT_BYTES;
+                stripped = 0;
+                dups = 0;
+                size = hevc_copy_base_layer(slot_mem, au, orig_au_size, &stripped, &dups);
+                if (size <= 0)
+                    return 0;
+            }
         }
     } else {
         memcpy(slot_mem, au, (size_t)size);
@@ -2125,6 +2152,9 @@ static int hevc_pps_tiles(const uint8_t *payload, int len, unsigned *cols, unsig
 }
 
 typedef struct {
+    int profile_idc;
+    int bit_depth;
+    int chroma_format_idc;
     int max_dpb;
     video_color_info color;
 } hevc_sps_info;
@@ -2181,24 +2211,32 @@ static void hevc_skip_st_rps(ps_bits *b, unsigned idx, unsigned *num_delta_pocs)
     }
 }
 
-/* Parse sps_max_dec_pic_buffering and VUI color metadata from an HEVC SPS
- * (payload after the 2-byte NAL header). */
+/* Parse profile/bit depth/chroma format, sps_max_dec_pic_buffering and VUI
+ * color metadata from an HEVC SPS (payload after the 2-byte NAL header). */
 static hevc_sps_info hevc_sps_parse_info(const uint8_t *payload, int len)
 {
-    hevc_sps_info info = { .color = kColorUnspecified };
+    hevc_sps_info info = { .chroma_format_idc = -1, .color = kColorUnspecified };
     ps_bits b = { payload, len, 0, 0, 0, 0 };
     ps_u(&b, 4);                                 /* vps_id */
     const unsigned max_sub = ps_u(&b, 3);        /* sps_max_sub_layers_minus1 */
     ps_u(&b, 1);                                 /* temporal_id_nesting_flag */
-    hevc_skip_ptl(&b, max_sub);                  /* profile_tier_level(1, max_sub) */
+    int profile_idc = 0;
+    hevc_skip_ptl(&b, max_sub, &profile_idc);    /* profile_tier_level(1, max_sub) */
     ps_ue(&b);                                   /* sps_id */
-    if (ps_ue(&b) == 3)                          /* chroma_format_idc */
+    const unsigned chroma = ps_ue(&b);           /* chroma_format_idc */
+    if (chroma == 3)
         ps_u(&b, 1);                             /* separate_colour_plane_flag */
     ps_ue(&b); ps_ue(&b);                        /* pic_width/height_in_luma_samples */
     if (ps_u(&b, 1)) {                           /* conformance_window_flag */
         ps_ue(&b); ps_ue(&b); ps_ue(&b); ps_ue(&b);
     }
-    ps_ue(&b); ps_ue(&b);                        /* bit_depth luma/chroma */
+    const unsigned bd_luma = ps_ue(&b) + 8;      /* bit_depth_luma */
+    const unsigned bd_chroma = ps_ue(&b) + 8;    /* bit_depth_chroma */
+    if (!b.err) {
+        info.profile_idc = profile_idc;
+        info.chroma_format_idc = (int)chroma;
+        info.bit_depth = (int)(bd_luma > bd_chroma ? bd_luma : bd_chroma);
+    }
     const unsigned log2_max_poc_lsb = ps_ue(&b) + 4;
     const unsigned sub_ord = ps_u(&b, 1);
     unsigned max_dpb = 0;
@@ -2273,6 +2311,12 @@ static hevc_sps_info hevc_sps_parse_info(const uint8_t *payload, int len)
 
 static void merge_sps_info(hevc_sps_info *dst, const hevc_sps_info *src)
 {
+    if (src->profile_idc == 2 || (!dst->profile_idc && src->profile_idc > 0))
+        dst->profile_idc = src->profile_idc;
+    if (src->bit_depth > dst->bit_depth)
+        dst->bit_depth = src->bit_depth;
+    if (src->chroma_format_idc >= 0 && dst->chroma_format_idc < 0)
+        dst->chroma_format_idc = src->chroma_format_idc;
     if (src->max_dpb > dst->max_dpb)
         dst->max_dpb = src->max_dpb;
     fill_video_color(&dst->color, &src->color);
@@ -2377,8 +2421,177 @@ static int hevc_extradata_tiles(const uint8_t *x, int n, unsigned *cols, unsigne
     return 0;
 }
 
+static void release_slot(struct dec_slot *slot, const nat_codec_desc *desc)
+{
+    if (!slot || !desc)
+        return;
+    if (slot->boot_w > 0 && slot->boot_h > 0 &&
+        (slot->max_w > slot->boot_w || slot->max_h > slot->boot_h ||
+         slot->cfg.max_dpb_frames != slot->boot_dpb)) {
+        size_t flex_before = 0, flex_after = 0;
+        (void)sceKernelAvailableFlexibleMemorySize(&flex_before);
+        note("EVO vdec native: restoring %s slot to boot size %ux%u (from %ux%u)  flex_before=%zuMB",
+             desc->tag, slot->boot_w, slot->boot_h, slot->max_w, slot->max_h,
+             flex_before >> 20);
+        slot_teardown(slot);
+        const char *stage = "?";
+        int rc = slot_bringup(slot, desc, (int)slot->boot_w, (int)slot->boot_h, &stage);
+        if (rc == 0) {
+            slot->ready = 1;
+        } else {
+            note("EVO vdec native: %s restore to boot size FAILED at [%s] rc=0x%08x",
+                 desc->tag, stage, (unsigned)rc);
+            slot_mark_down(slot, desc->idx);
+        }
+        (void)sceKernelAvailableFlexibleMemorySize(&flex_after);
+        note("EVO vdec native: flex after %s returned to boot size = %zuMB",
+             desc->tag, flex_after >> 20);
+    } else if (slot->decoder) {
+        const int64_t wd = nwd_enter("Reset (close)", NWD_RESET_MS);
+        sceVideodec2Reset(slot->decoder);   /* leave the resident decoder alive */
+        nwd_leave(wd);
+    }
+    pthread_mutex_lock(&g_evict_lock);
+    if (!g_evicted[desc->idx])
+        slot->owned = 0;      /* the next opener may have it (one down stays claimed) */
+    const int mine = g_evict_owner == slot;
+    pthread_mutex_unlock(&g_evict_lock);
+    if (mine)
+        restore_evicted_slots(slot);
+}
+
+static int switch_hevc_slot(evo_vdec_native *n, const nat_codec_desc *want, int sps_dpb)
+{
+    struct dec_slot *old_slot = n->slot;
+    const nat_codec_desc *old_desc = n->desc;
+    struct dec_slot *new_slot = &g_dec[want->idx];
+    uint32_t cap_w = 0, cap_h = 0;
+    slot_ceiling(want, &cap_w, &cap_h);
+    int w = roundup16(n->open_w);
+    int h = roundup16(n->open_h);
+    if ((uint32_t)w > cap_w || (uint32_t)h > cap_h) {
+        note("EVO vdec native: %s %dx%d exceeds ceiling %ux%u -> FFmpeg",
+             want->tag, w, h, cap_w, cap_h);
+        return -1;
+    }
+    if ((uint32_t)((w + 63) & ~63) <= cap_w) w = (w + 63) & ~63;
+    if ((uint32_t)((h + 63) & ~63) <= cap_h) h = (h + 63) & ~63;
+
+    pthread_mutex_lock(&g_evict_lock);
+    const int new_busy = new_slot->owned &&
+                         !(g_evicted[want->idx] && (g_evict_owner == old_slot || !g_evict_owner));
+    pthread_mutex_unlock(&g_evict_lock);
+    if (new_busy) {
+        note("EVO vdec native: %s slot already in use -> FFmpeg", want->tag);
+        return -1;
+    }
+
+    note("EVO vdec native: in-band HEVC SPS requires %s - switching from %s (%dx%d)",
+         want->tag, old_desc->tag, w, h);
+    release_slot(old_slot, old_desc);
+    n->slot = NULL;
+    n->dec = NULL;
+    n->input_mem = NULL;
+    n->frame_mem = NULL;
+    n->frame_size = 0;
+
+    int was_down = 0, evicted_here = 0;
+    pthread_mutex_lock(&g_evict_lock);
+    if (g_evicted[want->idx] && !g_evict_owner) {
+        was_down = 1;
+        new_slot->owned = 0;
+    }
+    pthread_mutex_unlock(&g_evict_lock);
+    if (new_slot->owned) {
+        note("EVO vdec native: %s slot became busy -> FFmpeg", want->tag);
+        return -1;
+    }
+    if (was_down) {
+        if ((uint32_t)w < new_slot->boot_w) w = (int)(new_slot->boot_w < cap_w ? new_slot->boot_w : cap_w);
+        if ((uint32_t)h < new_slot->boot_h) h = (int)(new_slot->boot_h < cap_h ? new_slot->boot_h : cap_h);
+    }
+
+    int want_dpb = 0;
+    if (g_tune.dpb <= 0 && sps_dpb > 6 && sps_dpb <= 16)
+        want_dpb = sps_dpb;
+    const int need_resize = ((uint32_t)w > new_slot->max_w || (uint32_t)h > new_slot->max_h) &&
+                            (uint32_t)w <= cap_w && (uint32_t)h <= cap_h;
+    const int need_dpb = want_dpb > 0 && new_slot->cfg.max_dpb_frames != want_dpb &&
+                         (uint32_t)w <= cap_w && (uint32_t)h <= cap_h;
+    if (need_resize || need_dpb || was_down) {
+        uint32_t old_w = new_slot->max_w;
+        uint32_t old_h = new_slot->max_h;
+        note("EVO vdec native: resizing %s slot %ux%u -> %dx%d (want_dpb=%d) on demand",
+             want->tag, old_w, old_h, w, h, want_dpb);
+        slot_teardown(new_slot);
+        const char *stage = "?";
+        const int deepen = want->pipeline_depth < DECODE_INPUT_QUEUE_DEPTH &&
+                           (w > 1920 || h > 1088);
+        int rc = bringup_for_stream(new_slot, want, w, h, deepen, want_dpb, &evicted_here, &stage);
+        if (rc == 0) {
+            new_slot->ready = 1;
+            if (was_down) {
+                pthread_mutex_lock(&g_evict_lock);
+                g_evicted[want->idx] = 0;
+                pthread_mutex_unlock(&g_evict_lock);
+            }
+            note("EVO vdec native: on-demand resize %s to %dx%d (dpb=%d, depth=%u) OK",
+                 want->tag, w, h, (int)new_slot->cfg.max_dpb_frames, (unsigned)new_slot->cfg.pipeline_depth);
+        } else {
+            note("EVO vdec native: on-demand resize %s to %dx%d FAILED at [%s] rc=0x%08x",
+                 want->tag, w, h, stage, (unsigned)rc);
+            slot_teardown(new_slot);
+            if (old_w == 0 || old_h == 0) {
+                old_w = new_slot->boot_w;
+                old_h = new_slot->boot_h;
+            }
+            stage = "?";
+            if (old_w > 0 && old_h > 0 && slot_bringup(new_slot, want, (int)old_w, (int)old_h, &stage) == 0) {
+                new_slot->ready = 1;
+                if (was_down) {
+                    pthread_mutex_lock(&g_evict_lock);
+                    g_evicted[want->idx] = 0;
+                    pthread_mutex_unlock(&g_evict_lock);
+                }
+            } else {
+                slot_mark_down(new_slot, want->idx);
+            }
+            if (evicted_here)
+                restore_evicted_slots(new_slot);
+            return -1;
+        }
+    }
+    if (!new_slot->ready || !new_slot->decoder) {
+        if (was_down && !new_slot->ready)
+            slot_mark_down(new_slot, want->idx);
+        if (evicted_here)
+            restore_evicted_slots(new_slot);
+        return -1;
+    }
+
+    new_slot->owned = 1;
+    {
+        const int64_t wd = nwd_enter("Reset", NWD_RESET_MS);
+        sceVideodec2Reset(new_slot->decoder);
+        nwd_leave(wd);
+    }
+    n->desc = want;
+    n->slot = new_slot;
+    n->dec = new_slot->decoder;
+    n->input_mem = (uint8_t *)new_slot->input_mem;
+    n->frame_mem = (uint8_t *)new_slot->frame_mem;
+    n->frame_size = new_slot->frame_size;
+    n->au_ring = 0;
+    n->last_out_slot[0] = -1;
+    n->last_out_slot[1] = -1;
+    n->hevc_probe_inband = 0;
+    return 0;
+}
+
 /* Inspect in-band HEVC SPS/PPS before the first decoded frame: detects tiled
- * Live TV/TS streams missing PPS in extradata, and fills missing VUI color info. */
+ * Live TV/TS streams missing PPS in extradata, fills missing VUI color info,
+ * and switches HEVC -> HEVC10 when container extradata lacked parameter sets.
+ * Returns: 0 continue, 1 tiled decline, 2 format/switch decline, 3 slot switched. */
 static int hevc_au_check_inband(evo_vdec_native *n, const uint8_t *au, int size)
 {
     int nal = -1;
@@ -2388,13 +2601,17 @@ static int hevc_au_check_inband(evo_vdec_native *n, const uint8_t *au, int size)
             break;
         }
     }
+    hevc_sps_info sps = { .chroma_format_idc = -1, .color = kColorUnspecified };
+    int found_sps = 0;
     while (nal >= 0 && nal < size) {
         int next_nal = -1;
         const int end = annexb_nal_end(au, size, nal, &next_nal);
         const int type = (au[nal] >> 1) & 0x3f;
         if (type == 33 && end - nal > 2) {
             const hevc_sps_info s = hevc_sps_parse_info(au + nal + 2, end - nal - 2);
+            merge_sps_info(&sps, &s);
             fill_video_color(&n->color, &s.color);
+            found_sps = 1;
         } else if (type == 34 && !g_tune.tiles_hw && end - nal > 2) {
             unsigned cols = 0, rows = 0;
             if (hevc_pps_tiles(au + nal + 2, end - nal - 2, &cols, &rows)) {
@@ -2404,7 +2621,41 @@ static int hevc_au_check_inband(evo_vdec_native *n, const uint8_t *au, int size)
         }
         nal = next_nal;
     }
+    if (found_sps && n->hevc_probe_inband && n->dec_calls == 0) {
+        if (sps.chroma_format_idc > 1 || sps.bit_depth > 10) {
+            note("EVO vdec native: HEVC in-band SPS chroma=%d bd=%d unsupported -> FFmpeg",
+                 sps.chroma_format_idc, sps.bit_depth);
+            n->hevc_probe_inband = 0;
+            return 2;
+        }
+        if ((sps.profile_idc == 2 || sps.bit_depth == 10) && n->desc->idx == NAT_HEVC) {
+            if (switch_hevc_slot(n, &g_codec[NAT_HEVC10], sps.max_dpb) != 0)
+                return 2;
+            return 3;
+        }
+        n->hevc_probe_inband = 0;
+    }
     return 0;
+}
+
+static int pix_fmt_has_depth(int fmt)
+{
+    switch (fmt) {
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUVJ420P:
+    case AV_PIX_FMT_NV12:
+    case AV_PIX_FMT_YUV420P10LE:
+    case AV_PIX_FMT_YUV420P10BE:
+    case AV_PIX_FMT_P010LE:
+    case AV_PIX_FMT_P010BE:
+    case AV_PIX_FMT_YUV420P12LE:
+    case AV_PIX_FMT_YUV420P12BE:
+    case AV_PIX_FMT_YUV422P12LE:
+    case AV_PIX_FMT_YUV444P12LE:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static int pix_fmt_is_420_or_unknown(int fmt)
@@ -2432,6 +2683,7 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
         return NULL;
 
     const AVCodecParameters *par = (const AVCodecParameters *)p->avctx_params;
+    int profile = par->profile;
     int bit_depth = par->bits_per_raw_sample > 8 ? par->bits_per_raw_sample : 8;
     if (par->format == AV_PIX_FMT_YUV420P10LE || par->format == AV_PIX_FMT_YUV420P10BE ||
         par->format == AV_PIX_FMT_P010LE || par->format == AV_PIX_FMT_P010BE ||
@@ -2441,11 +2693,8 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
         par->format == AV_PIX_FMT_YUV422P12LE || par->format == AV_PIX_FMT_YUV444P12LE)
         bit_depth = 12;
 
-    const nat_codec_desc *d = codec_desc_for(par->codec_id, par->profile, bit_depth);
-    if (!d)
-        return NULL;                     /* AV1 / anything with no sce route */
     if (!pix_fmt_is_420_or_unknown(par->format)) {
-        note("EVO vdec native: %s non-4:2:0 fmt=%d -> FFmpeg", d->tag, (int)par->format);
+        note("EVO vdec native: codec=%d non-4:2:0 fmt=%d -> FFmpeg", (int)par->codec_id, (int)par->format);
         return NULL;
     }
     if (par->codec_id == AV_CODEC_ID_H264 && par->level > 52) {
@@ -2453,7 +2702,8 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
         return NULL;
     }
     evo_vdec_tiled_declined = 0;
-    hevc_sps_info sps_info = { .color = kColorUnspecified };
+    hevc_sps_info sps_info = { .chroma_format_idc = -1, .color = kColorUnspecified };
+    int hevc_probe_inband = 0;
     if (par->codec_id == AV_CODEC_ID_HEVC) {
         unsigned cols = 0, rows = 0;
         tune_load();
@@ -2464,14 +2714,37 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
             return NULL;
         }
         sps_info = hevc_extradata_info(par->extradata, par->extradata_size);
+        if (sps_info.chroma_format_idc > 1 || sps_info.bit_depth > 10) {
+            note("EVO vdec native: HEVC SPS chroma=%d bd=%d unsupported -> FFmpeg",
+                 sps_info.chroma_format_idc, sps_info.bit_depth);
+            return NULL;
+        }
+        if (sps_info.bit_depth > bit_depth)
+            bit_depth = sps_info.bit_depth;
+        if (profile == FF_PROFILE_UNKNOWN) {
+            if (sps_info.profile_idc == 2 || bit_depth == 10)
+                profile = FF_PROFILE_HEVC_MAIN_10;
+            else if (sps_info.profile_idc == 1)
+                profile = FF_PROFILE_HEVC_MAIN;
+        }
+        hevc_probe_inband = (par->profile == FF_PROFILE_UNKNOWN &&
+                             !pix_fmt_has_depth(par->format) &&
+                             par->bits_per_raw_sample <= 0 &&
+                             sps_info.bit_depth == 0);
     }
 
-    int w = par->width  > 0 ? par->width  : p->width;
-    int h = par->height > 0 ? par->height : p->height;
+    const nat_codec_desc *d = codec_desc_for(par->codec_id, profile, bit_depth);
+    if (!d)
+        return NULL;                     /* AV1 / anything with no sce route */
 
-    if (!evo_vdec_native_supports(par->codec_id, par->profile, bit_depth, w, h)) {
+    const int open_w = par->width  > 0 ? par->width  : p->width;
+    const int open_h = par->height > 0 ? par->height : p->height;
+    int w = open_w;
+    int h = open_h;
+
+    if (!evo_vdec_native_supports(par->codec_id, profile, bit_depth, w, h)) {
         note("EVO vdec native: %s prof=%d %d-bit %dx%d unsupported -> FFmpeg",
-             d->tag, par->profile, bit_depth, w, h);
+             d->tag, profile, bit_depth, w, h);
         return NULL;
     }
 
@@ -2612,6 +2885,9 @@ evo_vdec_native *evo_vdec_native_open(const evo_vdec_open_params *p)
     n->frame_size = slot->frame_size;
     n->disp_w     = par->width  > 0 ? (uint32_t)par->width  : 0;
     n->disp_h     = par->height > 0 ? (uint32_t)par->height : 0;
+    n->open_w     = open_w;
+    n->open_h     = open_h;
+    n->hevc_probe_inband = hevc_probe_inband;
     n->color = (video_color_info){ par->color_trc, par->color_primaries, par->color_space, par->color_range };
     fill_video_color(&n->color, &sps_info.color);
     n->last_out_slot[0] = -1;
@@ -2862,44 +3138,8 @@ void evo_vdec_native_close(evo_vdec_native *v)
         v->annexb_extradata_size = 0;
     }
 
-    if (v->slot) {
-        struct dec_slot *slot = v->slot;
-        if (slot->boot_w > 0 && slot->boot_h > 0 &&
-            (slot->max_w > slot->boot_w || slot->max_h > slot->boot_h ||
-             slot->cfg.max_dpb_frames != slot->boot_dpb)) {
-            size_t flex_before = 0, flex_after = 0;
-            (void)sceKernelAvailableFlexibleMemorySize(&flex_before);
-            note("EVO vdec native: restoring %s slot to boot size %ux%u (from %ux%u)  flex_before=%zuMB",
-                 v->desc->tag, slot->boot_w, slot->boot_h, slot->max_w, slot->max_h,
-                 flex_before >> 20);
-            slot_teardown(slot);
-            const char *stage = "?";
-            int rc = slot_bringup(slot, v->desc, (int)slot->boot_w, (int)slot->boot_h, &stage);
-            if (rc == 0) {
-                slot->ready = 1;
-            } else {
-                note("EVO vdec native: %s restore to boot size FAILED at [%s] rc=0x%08x",
-                     v->desc->tag, stage, (unsigned)rc);
-                slot_mark_down(slot, v->desc->idx);
-            }
-            (void)sceKernelAvailableFlexibleMemorySize(&flex_after);
-            note("EVO vdec native: flex after %s returned to boot size = %zuMB",
-                 v->desc->tag, flex_after >> 20);
-        } else {
-            if (v->dec) {
-                const int64_t wd = nwd_enter("Reset (close)", NWD_RESET_MS);
-                sceVideodec2Reset(v->dec);   /* leave the resident decoder alive */
-                nwd_leave(wd);
-            }
-        }
-        pthread_mutex_lock(&g_evict_lock);
-        if (!g_evicted[v->desc->idx])
-            slot->owned = 0;      /* the next opener may have it (one down stays claimed) */
-        const int mine = g_evict_owner == slot;
-        pthread_mutex_unlock(&g_evict_lock);
-        if (mine)
-            restore_evicted_slots(slot);
-    }
+    if (v->slot)
+        release_slot(v->slot, v->desc);
 
     if (v->bsf)
         av_bsf_free(&v->bsf);
